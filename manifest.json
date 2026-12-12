@@ -1,6 +1,6 @@
 {
-  "name": "SOC.",
-  "short_name": "SOC.",
+  "name": "SOC",
+  "short_name": "SOC",
   "description": "Anonymous P2P messenger",
   "start_url": ".",
   "display": "standalone",
