@@ -1721,6 +1721,7 @@ let currentChatPeer = null;
 let reactionsStore = new Map();
 let activeReactionPicker = null;
 let pendingPeerCloseModals = new Set();
+let chatsLoadedOnce = false;
 
 const activeObjectUrls = new Set();
 
@@ -2050,7 +2051,8 @@ async function migrateLocalStorageToIDB() {
     }
 }
 
-async function loadSavedChats() {
+async function loadSavedChats(force = false) {
+    if (chatsLoadedOnce && !force) return;
     await migrateLocalStorageToIDB();
     revokeAllTrackedUrls();
     try {
@@ -2076,6 +2078,7 @@ async function loadSavedChats() {
                 history
             });
         }
+        chatsLoadedOnce = true;
     } catch (e) {
         console.error('IndexedDB loadSavedChats error:', e);
     }
@@ -2616,7 +2619,7 @@ async function openChat(peerId) {
     currentChatPeer = peerId;
     currentConn = chat.conn;
 
-    if ((!chat.conn || !chat.conn.open) && peer) {
+    if ((!chat.conn || !chat.conn.open) && peer && !peer.destroyed) {
         const newConn = peer.connect(peerId);
         chat.conn = newConn;
         setupConnectionForPeer(peerId, newConn);
@@ -3525,21 +3528,18 @@ function bindPeerEvents(targetPeer, fromRegistration) {
             localStorage.setItem('soc-nickname', myNick);
             updateHomeUI();
         }
-        await loadSavedChats();
-        for (const [peerId, chat] of activeChats.entries()) {
-            if (peerId !== myNick && (!chat.conn || !chat.conn.open)) {
-                const newConn = targetPeer.connect(peerId);
-                chat.conn = newConn;
-                setupConnectionForPeer(peerId, newConn);
-            }
-        }
+        if (!chatsLoadedOnce) await loadSavedChats();
         updateChatsListUI();
         checkActiveChatState();
     });
 
     targetPeer.on('error', (err) => {
+        if (err && (err.type === 'peer-unavailable' || err.type === 'network' || err.type === 'disconnected')) {
+            updateStatus('OFFLINE', '#aa5555');
+            return;
+        }
         updateStatus('ERROR', '#aa5555');
-        if (err.type === 'unavailable-id' && fromRegistration) {
+        if (err && err.type === 'unavailable-id' && fromRegistration) {
             animateModalClose(document.getElementById('registrationModal'), () => showNicknameTakenError('registration'));
         }
     });
@@ -3551,9 +3551,17 @@ function bindPeerEvents(targetPeer, fromRegistration) {
             if (existing.conn && existing.conn.open) { incomingConn.close(); return; }
         }
         if (activeChats.size >= 30) { incomingConn.close(); return; }
+        const existingChat = activeChats.get(peerId);
         activeChats.set(peerId, {
-            conn: incomingConn, nick: peerId, avatar: 'image/ava1.png', status: 'online',
-            displayName: peerId, unreadCount: 0, lastMessage: '---', lastActivity: Date.now(), history: []
+            conn: incomingConn,
+            nick: existingChat?.nick || peerId,
+            avatar: existingChat?.avatar || 'image/ava1.png',
+            status: 'online',
+            displayName: existingChat?.displayName || peerId,
+            unreadCount: existingChat?.unreadCount || 0,
+            lastMessage: existingChat?.lastMessage || '---',
+            lastActivity: existingChat?.lastActivity || Date.now(),
+            history: Array.isArray(existingChat?.history) ? existingChat.history : []
         });
         await saveAllChats();
         setupConnectionForPeer(peerId, incomingConn);
@@ -3565,7 +3573,7 @@ function bindPeerEvents(targetPeer, fromRegistration) {
 
 function startWithNick(nick, fromRegistration = true) {
     if (peer) peer.destroy();
-    peer = new Peer(nick, { debug: 2 });
+    peer = new Peer(nick, { debug: 1 });
     bindPeerEvents(peer, fromRegistration);
     updateStatus('CONNECTING...', '#b0b0b0');
 }
@@ -3623,7 +3631,7 @@ document.getElementById('saveProfileBtn').onclick = () => {
     updateHomeUI();
 
     if (peer) peer.destroy();
-    peer = new Peer(myNick, { debug: 2 });
+    peer = new Peer(myNick, { debug: 1 });
     bindPeerEvents(peer, false);
     peer.on('open', () => {
         if (currentConn && currentConn.open) currentConn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
@@ -3632,7 +3640,7 @@ document.getElementById('saveProfileBtn').onclick = () => {
         }
     });
     peer.on('error', (err) => {
-        if (err.type === 'unavailable-id') {
+        if (err && err.type === 'unavailable-id') {
             myNick = oldNick; myAvatar = oldAvatar; myStatus = oldStatus;
             localStorage.setItem('soc-nickname', myNick);
             localStorage.setItem('soc-avatar', myAvatar);
