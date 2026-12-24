@@ -1643,1994 +1643,2091 @@
 <input type="file" id="fileInput" hidden onchange="sendFile(this.files[0]); this.value='';">
 
 <script>
-    // Устанавливаем громкость звонков на 50%
+// ====== INDEXEDDB WRAPPER ======
+const socDB = (() => {
+    const DB_NAME = 'soc-db';
+    const DB_VERSION = 2;
+    let dbPromise = null;
+
+    function open() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
+            if (!('indexedDB' in window)) {
+                reject(new Error('IndexedDB not supported'));
+                return;
+            }
+            const req = indexedDB.open(DB_NAME, DB_VERSION);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains('chats')) {
+                    db.createObjectStore('chats', { keyPath: 'peerId' });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+        return dbPromise;
+    }
+
+    async function getAllChats() {
+        const db = await open();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('chats', 'readonly');
+            const req = tx.objectStore('chats').getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async function putChatsBatch(records) {
+        if (!records.length) return;
+        const db = await open();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('chats', 'readwrite');
+            const store = tx.objectStore('chats');
+            records.forEach(r => store.put(r));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    }
+
+    async function deleteChat(peerId) {
+        const db = await open();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction('chats', 'readwrite');
+            const store = tx.objectStore('chats');
+            store.delete(peerId);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+    }
+
+    return { getAllChats, putChatsBatch, deleteChat };
+})();
+
 document.getElementById('dialingSound').volume = 0.3;
 document.getElementById('ringingSound').volume = 0.3;
-    let myNick = localStorage.getItem('soc-nickname');
-    let myAvatar = localStorage.getItem('soc-avatar') || 'image/ava1.png';
-    let myStatus = localStorage.getItem('soc-status') || 'online';
-    let peer = null;
-    let currentConn = null;
-    let mediaRecorder = null;
-    let audioChunks = [];
-    let activeStream = null;
-    let activeChats = new Map();
-    let currentChatPeer = null;
-    let lastMessageText = "---";
-    let unreadGlobalCount = 0;
-    let isChatOpen = false;
-    let reactionsStore = new Map();
-    let activeReactionPicker = null;
 
-    let currentCall = null;
-    let localMediaStream = null;
-    let isMicMuted = false;
-    let isVideoCall = false;
-    let currentFacingMode = 'user';
+let myNick = localStorage.getItem('soc-nickname');
+let myAvatar = localStorage.getItem('soc-avatar') || 'image/ava1.png';
+let myStatus = localStorage.getItem('soc-status') || 'online';
+let peer = null;
+let currentConn = null;
+let mediaRecorder = null;
+let audioChunks = [];
+let activeStream = null;
+let activeChats = new Map();
+let currentChatPeer = null;
+let reactionsStore = new Map();
+let activeReactionPicker = null;
+let pendingPeerCloseModals = new Set();
 
-    // ====== TYPING INDICATOR ======
-    let peerIsTyping = false;
-    let myTypingTimeout = null;
-    let typingIndicatorEl = null;
-    let hideTypingTimeout = null;
+const activeObjectUrls = new Set();
 
-    // ====== MUTE SOUND ======
-    let isSoundMuted = localStorage.getItem('soc-muted') === 'true';
-    let tempMuted = isSoundMuted;
+let currentCall = null;
+let localMediaStream = null;
+let isMicMuted = false;
+let isVideoCall = false;
+let currentFacingMode = 'user';
 
-    // ====== NOTIFICATIONS ======
-    let notificationPermission = 'default';
+// ====== TYPING INDICATOR ======
+let peerIsTyping = false;
+let myTypingTimeout = null;
+let typingIndicatorEl = null;
+let hideTypingTimeout = null;
 
-    // ====== Таймер звонка ======
-    let callTimerInterval = null;
-    let callStartTime = null;
+// ====== MUTE SOUND ======
+let isSoundMuted = localStorage.getItem('soc-muted') === 'true';
+let tempMuted = isSoundMuted;
 
-    // ====== TAB TITLE UNREAD ======
-    const BASE_TITLE = 'SOC';
+// ====== NOTIFICATIONS ======
+let notificationPermission = 'default';
 
-    const homeScreen = document.getElementById('homeScreen');
-    const chatScreen = document.getElementById('chatScreen');
-    const homeNickSpan = document.getElementById('homeNick');
-    const homeStatusSpan = document.getElementById('homeStatus');
-    const homeAvatarImg = document.getElementById('homeAvatarImg');
-    const chatMessagesDiv = document.getElementById('chatMessages');
-    const peerNickChat = document.getElementById('peerNickChat');
-    const peerAvatarChat = document.getElementById('peerAvatarImg');
-    const connectSection = document.getElementById('connectSection');
-    const notConnectedPlaceholder = document.getElementById('notConnectedPlaceholder');
-    const scrollDownBtn = document.getElementById('scrollDownBtn');
-    
-    const isDesktop = window.innerWidth > 800;
+// ====== CALL TIMER ======
+let callTimerInterval = null;
+let callStartTime = null;
 
-    let lastDateLabel = "";
-    let isUserScrolling = false;
-    let scrollTimeout = null;
+const BASE_TITLE = 'SOC';
 
-    function playDialingSound() {
-        if (isSoundMuted) return;
-        const sound = document.getElementById('dialingSound');
-        if (sound) { sound.currentTime = 0; sound.play().catch(e => {}); }
+const homeScreen = document.getElementById('homeScreen');
+const chatScreen = document.getElementById('chatScreen');
+const homeNickSpan = document.getElementById('homeNick');
+const homeStatusSpan = document.getElementById('homeStatus');
+const homeAvatarImg = document.getElementById('homeAvatarImg');
+const chatMessagesDiv = document.getElementById('chatMessages');
+const peerNickChat = document.getElementById('peerNickChat');
+const peerAvatarChat = document.getElementById('peerAvatarImg');
+const notConnectedPlaceholder = document.getElementById('notConnectedPlaceholder');
+const scrollDownBtn = document.getElementById('scrollDownBtn');
+
+const isDesktop = window.innerWidth > 800;
+
+let lastDateLabel = '';
+let isUserScrolling = false;
+let scrollTimeout = null;
+
+function trackObjectUrl(url) {
+    if (url && url.startsWith('blob:')) activeObjectUrls.add(url);
+    return url;
+}
+
+function revokeAllTrackedUrls() {
+    for (const url of activeObjectUrls) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
     }
-    function stopDialingSound() {
-        const sound = document.getElementById('dialingSound');
-        if (sound) { sound.pause(); sound.currentTime = 0; }
-    }
-    function playRingingSound() {
-        if (isSoundMuted) return;
-        const sound = document.getElementById('ringingSound');
-        if (sound) { sound.currentTime = 0; sound.play().catch(e => {}); }
-    }
-    function stopRingingSound() {
-        const sound = document.getElementById('ringingSound');
-        if (sound) { sound.pause(); sound.currentTime = 0; }
-    }
+    activeObjectUrls.clear();
+}
 
-    // ====== MUTE SOUND логіка ======
-    function updateMuteButtonVisual() {
-        const btn = document.getElementById('muteSoundBtn');
-        if (!btn) return;
-        if (tempMuted) btn.classList.add('muted');
+function playDialingSound() {
+    if (isSoundMuted) return;
+    const sound = document.getElementById('dialingSound');
+    if (sound) { sound.currentTime = 0; sound.play().catch(() => {}); }
+}
+function stopDialingSound() {
+    const sound = document.getElementById('dialingSound');
+    if (sound) { sound.pause(); sound.currentTime = 0; }
+}
+function playRingingSound() {
+    if (isSoundMuted) return;
+    const sound = document.getElementById('ringingSound');
+    if (sound) { sound.currentTime = 0; sound.play().catch(() => {}); }
+}
+function stopRingingSound() {
+    const sound = document.getElementById('ringingSound');
+    if (sound) { sound.pause(); sound.currentTime = 0; }
+}
+
+function updateMuteButtonVisual() {
+    const btn = document.getElementById('muteSoundBtn');
+    if (!btn) return;
+    if (tempMuted) btn.classList.add('muted');
+    else btn.classList.remove('muted');
+}
+
+function applyMuteState() {
+    const btn = document.getElementById('muteSoundBtn');
+    if (btn) {
+        if (isSoundMuted) btn.classList.add('muted');
         else btn.classList.remove('muted');
     }
+    document.querySelectorAll('audio').forEach(a => {
+        if (a.id === 'remoteAudio') return;
+        a.muted = isSoundMuted;
+    });
+}
 
-    function applyMuteState() {
-        const btn = document.getElementById('muteSoundBtn');
-        if (btn) {
-            if (isSoundMuted) btn.classList.add('muted');
-            else btn.classList.remove('muted');
-        }
-        document.querySelectorAll('audio').forEach(a => {
-            if (a.id === 'remoteAudio') return;
-            a.muted = isSoundMuted;
-        });
-    }
+function toggleMuteSound() {
+    tempMuted = !tempMuted;
+    updateMuteButtonVisual();
+}
 
-    function toggleMuteSound() {
-        tempMuted = !tempMuted;
-        updateMuteButtonVisual();
-    }
+function playMsgSound() {
+    if (isSoundMuted) return;
+    const sound = document.getElementById('msgSound');
+    if (sound) sound.play().catch(() => {});
+}
 
-    function playMsgSound() {
-        if (isSoundMuted) return;
-        const sound = document.getElementById('msgSound');
-        if (sound) sound.play().catch(e => {});
+async function requestNotificationPermissionOnLoad() {
+    if (!('Notification' in window)) return false;
+    if (Notification.permission === 'granted') {
+        notificationPermission = 'granted';
+        return true;
     }
-
-    // ====== NOTIFICATIONS ======
-    function checkNotificationPermission() {
-        if (!('Notification' in window)) return 'unsupported';
-        return Notification.permission;
+    if (Notification.permission === 'denied') {
+        notificationPermission = 'denied';
+        return false;
     }
-
-    async function requestNotificationPermissionOnLoad() {
-        if (!('Notification' in window)) {
-            console.log('Notifications not supported');
-            return false;
-        }
-        if (Notification.permission === 'granted') {
-            notificationPermission = 'granted';
-            return true;
-        }
-        if (Notification.permission === 'denied') {
-            notificationPermission = 'denied';
-            return false;
-        }
-        try {
-            const permission = await Notification.requestPermission();
-            notificationPermission = permission;
-            if (permission === 'granted') {
-                try {
-                    new Notification("SOC", {
-                        body: "Notifications enabled!",
-                        icon: "logo.png",
-                        silent: true
-                    });
-                } catch (e) {}
-            }
-            return permission === 'granted';
-        } catch (e) {
-            console.error('Notification permission error:', e);
-            return false;
-        }
-    }
-
-    function showNotification(title, body, icon) {
-        if (isSoundMuted) return;
-        
-        if (!('Notification' in window)) return;
-        if (Notification.permission !== 'granted') return;
-        if (!document.hidden) return;
-
-        try {
-            const notif = new Notification(title || 'SOC', {
-                body: body || 'New message',
-                icon: icon || 'logo.png',
-                badge: 'logo.png',
-                tag: 'soc-message-' + Date.now(),
-                silent: false,
-                requireInteraction: false
-            });
-
-            notif.onclick = () => {
-                window.focus();
-                notif.close();
-            };
-
-            setTimeout(() => notif.close(), 5000);
-        } catch (e) {
-            console.error('Notification error:', e);
-        }
-    }
-
-    function buildNotificationBody(payload, chat) {
-        if (payload.type === 'text') {
-            const text = payload.data;
-            return text.length > 100 ? text.substring(0, 97) + '...' : text;
-        }
-        if (payload.type === 'image') return '✿ Photo';
-        if (payload.type === 'audio') return '♪ Voice message';
-        if (payload.type === 'video') return '▶︎ Video';
-        if (payload.type === 'file') return `⛘ ${payload.fileName || 'File'}`;
-        return 'New message';
-    }
-
-    function escapeHtml(str) {
-        if (!str) return '';
-        return str.replace(/[&<>]/g, function(m) {
-            if (m === '&') return '&amp;';
-            if (m === '<') return '&lt;';
-            if (m === '>') return '&gt;';
-            return m;
-        });
-    }
-
-    function formatFileSize(bytes) {
-        if (bytes < 1024) return bytes + ' B';
-        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-        return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
-    }
-    
-    function updateStatus(text, colorHint) {
-        const st = document.getElementById('status');
-        st.innerText = text.toUpperCase();
-        st.style.color = colorHint || '#bbb';
-    }
-    
-    function showAlert(msg, callback) {
-        const overlay = document.getElementById('modal-overlay');
-        document.getElementById('modal-text').innerText = msg;
-        const actionsDiv = document.getElementById('modal-actions');
-        actionsDiv.innerHTML = `<button class="modal-btn" id="alertOkBtn">OK</button>`;
-        showModalWithAnimation(overlay);
-        document.getElementById('alertOkBtn').onclick = () => {
-            animateModalClose(overlay, () => { if (callback) callback(); });
-        };
-    }
-    
-    function updateHomeUI() {
-        homeNickSpan.innerText = myNick || '---';
-        homeStatusSpan.innerText = myStatus;
-        homeAvatarImg.src = myAvatar;
-    }
-    
-    function isValidNick(nick) {
-        if (!nick || nick.length < 3) return false;
-        return /^[a-zA-Z0-9_]{3,20}$/.test(nick);
-    }
-    
-    function saveAllChats() {
-        const toSave = {};
-        for (const [peerId, chat] of activeChats.entries()) {
-            toSave[peerId] = {
-                nick: chat.nick,
-                avatar: chat.avatar,
-                status: chat.status,
-                displayName: chat.displayName,
-                unreadCount: chat.unreadCount,
-                lastMessage: chat.lastMessage,
-                history: chat.history || []
-            };
-        }
-        localStorage.setItem('soc-active-chats', JSON.stringify(toSave));
-    }
-    
-    function loadSavedChats() {
-        const saved = localStorage.getItem('soc-active-chats');
-        if (saved) {
+    try {
+        const permission = await Notification.requestPermission();
+        notificationPermission = permission;
+        if (permission === 'granted') {
             try {
-                const chats = JSON.parse(saved);
-                for (const [peerId, data] of Object.entries(chats)) {
-                    if (data.nick) {
-                        activeChats.set(peerId, {
-                            conn: null,
-                            nick: data.nick,
-                            avatar: data.avatar || 'image/ava1.png',
-                            status: data.status || 'offline',
-                            displayName: data.displayName || data.nick,
-                            unreadCount: data.unreadCount || 0,
-                            lastMessage: data.lastMessage || '---',
-                            history: data.history || []
-                        });
-                    }
-                }
-            } catch(e) { console.error(e); }
+                new Notification('SOC', { body: 'Notifications enabled!', icon: 'logo.png', silent: true });
+            } catch (e) {}
         }
+        return permission === 'granted';
+    } catch (e) {
+        return false;
     }
+}
 
-    // ====== TITLE UNREAD BADGE ======
-    function getTotalUnread() {
-        let total = 0;
-        for (const chat of activeChats.values()) {
-            total += (chat.unreadCount || 0);
-        }
-        return total;
+function showNotification(title, body, icon) {
+    if (isSoundMuted) return;
+    if (!('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+    if (!document.hidden) return;
+    try {
+        const notif = new Notification(title || 'SOC', {
+            body: body || 'New message',
+            icon: icon || 'logo.png',
+            badge: 'logo.png',
+            tag: 'soc-message-' + Date.now(),
+            silent: false,
+            requireInteraction: false
+        });
+        notif.onclick = () => { window.focus(); notif.close(); };
+        setTimeout(() => notif.close(), 5000);
+    } catch (e) {}
+}
+
+function buildNotificationBody(payload) {
+    if (payload.type === 'text') {
+        const text = payload.data;
+        return text.length > 100 ? text.substring(0, 97) + '...' : text;
     }
+    if (payload.type === 'image') return '✿ Photo';
+    if (payload.type === 'audio') return '♪ Voice message';
+    if (payload.type === 'video') return '▶︎ Video';
+    if (payload.type === 'file') return `⛘ ${payload.fileName || 'File'}`;
+    return 'New message';
+}
 
-    function updateTabTitle() {
-        const total = getTotalUnread();
-        if (total > 0) {
-            document.title = `New message (${total})`;
+function formatLastMessageLabel(type, data, fileName) {
+    if (type === 'text') {
+        return data.length > 30 ? data.substring(0, 27) + '...' : data;
+    }
+    if (type === 'image') return '✿ Photo';
+    if (type === 'audio') return '♪ Voice';
+    if (type === 'video') return '▶︎ Video';
+    return `⛘ ${fileName || 'File'}`;
+}
+
+function escapeHtml(str) {
+    if (!str) return '';
+    return str.replace(/[&<>]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[m]));
+}
+
+function formatFileSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function updateStatus(text, colorHint) {
+    const st = document.getElementById('status');
+    st.innerText = text.toUpperCase();
+    st.style.color = colorHint || '#bbb';
+}
+
+function showAlert(msg, callback) {
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-text').innerText = msg;
+    const actionsDiv = document.getElementById('modal-actions');
+    actionsDiv.innerHTML = `<button class="modal-btn" id="alertOkBtn">OK</button>`;
+    showModalWithAnimation(overlay);
+    document.getElementById('alertOkBtn').onclick = () => {
+        animateModalClose(overlay, () => { if (callback) callback(); });
+    };
+}
+
+function updateHomeUI() {
+    homeNickSpan.innerText = myNick || '---';
+    homeStatusSpan.innerText = myStatus;
+    homeAvatarImg.src = myAvatar;
+}
+
+function isValidNick(nick) {
+    if (!nick || nick.length < 3) return false;
+    return /^[a-zA-Z0-9_]{3,20}$/.test(nick);
+}
+
+function getChatActivityTime(chat) {
+    if (!chat) return 0;
+    if (typeof chat.lastActivity === 'number' && chat.lastActivity > 0) return chat.lastActivity;
+    const lastHist = chat.history && chat.history[chat.history.length - 1];
+    return lastHist && typeof lastHist.time === 'number' ? lastHist.time : 0;
+}
+
+function normalizeHistoryItemForStorage(item) {
+    return {
+        data: (item.data && item.data.startsWith('blob:')) ? null : (item.data || null),
+        blob: item.blob instanceof Blob ? item.blob : null,
+        side: item.side,
+        type: item.type,
+        time: item.time || Date.now(),
+        msgId: item.msgId,
+        fileName: item.fileName || null,
+        fileSize: item.fileSize || null,
+        mimeType: item.mimeType || null
+    };
+}
+
+function resolveHistoryItemUrl(item) {
+    if (item.blob instanceof Blob) {
+        return trackObjectUrl(URL.createObjectURL(item.blob));
+    }
+    if (item.data && !item.data.startsWith('blob:')) {
+        return item.data;
+    }
+    return '';
+}
+
+function buildChatRecords() {
+    const records = [];
+    for (const [peerId, chat] of activeChats.entries()) {
+        const history = Array.isArray(chat.history)
+            ? chat.history.map(normalizeHistoryItemForStorage)
+            : [];
+        const lastActivity = getChatActivityTime(chat);
+        records.push({
+            peerId,
+            nick: chat.nick,
+            avatar: chat.avatar || 'image/ava1.png',
+            status: chat.status || 'offline',
+            displayName: chat.displayName || chat.nick,
+            unreadCount: chat.unreadCount || 0,
+            lastMessage: chat.lastMessage || '---',
+            lastActivity,
+            history
+        });
+    }
+    return records;
+}
+
+async function saveAllChats() {
+    try {
+        await socDB.putChatsBatch(buildChatRecords());
+    } catch (e) {
+        console.error('IndexedDB saveAllChats error:', e);
+    }
+}
+
+async function updateChatActivityAndSave(peerId, { lastMessage, historyItem, unreadDelta, resetUnread } = {}) {
+    const chat = activeChats.get(peerId);
+    if (!chat) return;
+
+    const now = Date.now();
+    if (lastMessage !== undefined) chat.lastMessage = lastMessage;
+    if (resetUnread) chat.unreadCount = 0;
+    else if (unreadDelta) chat.unreadCount = (chat.unreadCount || 0) + unreadDelta;
+
+    if (!Array.isArray(chat.history)) chat.history = [];
+    if (historyItem) {
+        const idx = chat.history.findIndex(m => m.msgId === historyItem.msgId);
+        if (idx >= 0) {
+            chat.history[idx] = { ...chat.history[idx], ...historyItem };
         } else {
-            document.title = BASE_TITLE;
+            chat.history.push(historyItem);
         }
+        if (chat.history.length > 50) chat.history.shift();
+        chat.lastActivity = Math.max(now, historyItem.time || now);
+    } else if (lastMessage !== undefined) {
+        chat.lastActivity = now;
     }
-    
-    function updateChatsListUI() {
-        let container = document.getElementById('chatsListContainer');
-        if (!container) return;
-        container.innerHTML = '';
-        
-        let hasChats = false;
-        for (const [peerId, chat] of activeChats.entries()) {
-            hasChats = true;
-            const chatRow = document.createElement('div');
-            chatRow.className = 'active-chat-row';
-            chatRow.style.margin = '0';
-            chatRow.style.marginBottom = '8px';
-            
-            const displayName = chat.displayName || chat.nick;
-            const statusClass = chat.status === 'online' ? 'online' : (chat.status === 'offline' ? 'offline' : 'away');
-            const isActive = (currentChatPeer === peerId);
-            
-            if (isActive) {
-                chatRow.style.border = '1px solid #888';
-                chatRow.style.background = '#1f1f1f';
-            }
-            
-            chatRow.innerHTML = `
-                <div class="active-chat-left" data-peer="${peerId}">
-                    <div class="active-chat-avatar" style="position:relative;">
-                        <img src="${chat.avatar || 'image/ava1.png'}" draggable="false">
-                        <span class="status-dot ${statusClass}" id="status-dot-${peerId}"></span>
-                    </div>
-                    <div class="active-chat-info">
-                        <div class="active-chat-nick">${escapeHtml(displayName)}</div>
-                        <div class="active-chat-lastmsg">${escapeHtml(chat.lastMessage || '---')}</div>
-                    </div>
-                    ${chat.unreadCount > 0 ? `<div class="unread-badge" style="position:relative; top:0; right:0;">${chat.unreadCount}</div>` : ''}
-                </div>
-                <button class="close-chat-icon" data-peer="${peerId}" onclick="event.stopPropagation(); removeChat('${peerId}')">
-                    <img src="image/close.png" alt="✕" draggable="false">
-                </button>
-            `;
-            
-            const chatLeft = chatRow.querySelector('.active-chat-left');
-            chatLeft.addEventListener('click', (function(id) {
-                return function() { openChat(id); };
-            })(peerId));
-            
-            container.appendChild(chatRow);
-        }
-        
-        if (hasChats) {
-            notConnectedPlaceholder.style.display = 'none';
-        } else {
-            notConnectedPlaceholder.style.display = 'flex';
-        }
 
-        updateTabTitle();
-    }
-    
-    function loadChatHistoryForPeer(peerId) {
-        const chat = activeChats.get(peerId);
-        if (!chat || !chatMessagesDiv) return;
-        chatMessagesDiv.innerHTML = '';
-        lastDateLabel = '';
-        reactionsStore.clear();
-        typingIndicatorEl = null;
-        if (chat.history && chat.history.length) {
-            chat.history.forEach(item => {
-                addMsgToChat(item.data, item.side, item.type, item.time, item.msgId, item.fileName, item.fileSize);
+    await saveAllChats();
+    updateChatsListUI();
+}
+
+async function migrateLocalStorageToIDB() {
+    const saved = localStorage.getItem('soc-active-chats');
+    if (!saved) return;
+    try {
+        const chats = JSON.parse(saved);
+        const records = [];
+        for (const [peerId, data] of Object.entries(chats)) {
+            if (!data || !data.nick) continue;
+            const history = Array.isArray(data.history) ? data.history.map(normalizeHistoryItemForStorage) : [];
+            const lastHist = history[history.length - 1];
+            records.push({
+                peerId,
+                nick: data.nick,
+                avatar: data.avatar || 'image/ava1.png',
+                status: data.status || 'offline',
+                displayName: data.displayName || data.nick,
+                unreadCount: data.unreadCount || 0,
+                lastMessage: data.lastMessage || '---',
+                lastActivity: lastHist ? (lastHist.time || 0) : 0,
+                history
             });
         }
-        setTimeout(() => {
-            if (chatMessagesDiv) chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight;
-        }, 100);
+        if (records.length) {
+            await socDB.putChatsBatch(records);
+        }
+        localStorage.removeItem('soc-active-chats');
+    } catch (e) {
+        console.error('Migration error:', e);
     }
-    
-    function linkify(inputText) {
-        if (!inputText) return '';
-        let escaped = escapeHtml(inputText);
-        let replacePattern = /(\b(https?|ftp):\/\/[-A-Z0-9+&@#\/%?=~_|!:,.;]*[-A-Z0-9+&@#\/%=~_|])/gim;
-        let replacedText = escaped.replace(replacePattern, '<a href="$1" target="_blank" rel="noopener noreferrer" style="color: #61afef; text-decoration: underline;">$1</a>');
-        let replacePattern2 = /(^|[^\/])(www\.[\S]+(\b|$))/gim;
-        let finalResult = replacedText.replace(replacePattern2, '$1<a href="http://$2" target="_blank" rel="noopener noreferrer" style="color: #61afef; text-decoration: underline;">$2</a>');
-        return finalResult;
+}
+
+async function loadSavedChats() {
+    await migrateLocalStorageToIDB();
+    revokeAllTrackedUrls();
+    try {
+        const rows = await socDB.getAllChats();
+        activeChats.clear();
+        for (const data of rows) {
+            if (!data || !data.peerId || !data.nick) continue;
+            const history = Array.isArray(data.history) ? data.history : [];
+            const lastHist = history[history.length - 1];
+            const lastActivity = typeof data.lastActivity === 'number' && data.lastActivity > 0
+                ? data.lastActivity
+                : (lastHist && typeof lastHist.time === 'number' ? lastHist.time : 0);
+
+            activeChats.set(data.peerId, {
+                conn: null,
+                nick: data.nick,
+                avatar: data.avatar || 'image/ava1.png',
+                status: data.status || 'offline',
+                displayName: data.displayName || data.nick,
+                unreadCount: data.unreadCount || 0,
+                lastMessage: data.lastMessage || '---',
+                lastActivity,
+                history
+            });
+        }
+    } catch (e) {
+        console.error('IndexedDB loadSavedChats error:', e);
+    }
+}
+
+function getTotalUnread() {
+    let total = 0;
+    for (const chat of activeChats.values()) {
+        total += (chat.unreadCount || 0);
+    }
+    return total;
+}
+
+function updateTabTitle() {
+    const total = getTotalUnread();
+    document.title = total > 0 ? `New message (${total})` : BASE_TITLE;
+}
+
+function updateChatsListUI() {
+    const container = document.getElementById('chatsListContainer');
+    if (!container) return;
+    container.innerHTML = '';
+
+    const sortedChats = Array.from(activeChats.entries()).sort(
+        (a, b) => getChatActivityTime(b[1]) - getChatActivityTime(a[1])
+    );
+
+    let hasChats = false;
+    for (const [peerId, chat] of sortedChats) {
+        hasChats = true;
+        const chatRow = document.createElement('div');
+        chatRow.className = 'active-chat-row';
+        chatRow.style.margin = '0';
+        chatRow.style.marginBottom = '8px';
+
+        const displayName = chat.displayName || chat.nick;
+        const statusClass = chat.status === 'online' ? 'online' : (chat.status === 'offline' ? 'offline' : 'away');
+        const isActive = (currentChatPeer === peerId);
+
+        if (isActive) {
+            chatRow.style.border = '1px solid #888';
+            chatRow.style.background = '#1f1f1f';
+        }
+
+        chatRow.innerHTML = `
+            <div class="active-chat-left" data-peer="${peerId}">
+                <div class="active-chat-avatar" style="position:relative;">
+                    <img src="${chat.avatar || 'image/ava1.png'}" draggable="false">
+                    <span class="status-dot ${statusClass}" id="status-dot-${peerId}"></span>
+                </div>
+                <div class="active-chat-info">
+                    <div class="active-chat-nick">${escapeHtml(displayName)}</div>
+                    <div class="active-chat-lastmsg">${escapeHtml(chat.lastMessage || '---')}</div>
+                </div>
+                ${chat.unreadCount > 0 ? `<div class="unread-badge" style="position:relative; top:0; right:0;">${chat.unreadCount}</div>` : ''}
+            </div>
+            <button class="close-chat-icon" data-peer="${peerId}" onclick="event.stopPropagation(); removeChat('${peerId}')">
+                <img src="image/close.png" alt="✕" draggable="false">
+            </button>
+        `;
+
+        chatRow.querySelector('.active-chat-left').addEventListener('click', () => openChat(peerId));
+        container.appendChild(chatRow);
     }
 
-    function createFileAttachmentElement(dataUrl, fileName, fileSize) {
-        const a = document.createElement('a');
-        a.className = 'file-attachment';
-        a.href = dataUrl;
-        a.download = fileName || 'file';
-        
-        const icon = document.createElement('span');
-        icon.className = 'file-icon';
-        icon.innerText = '⛘';
-        
-        const info = document.createElement('div');
-        info.className = 'file-info';
-        
-        const nameEl = document.createElement('div');
-        nameEl.className = 'file-name';
-        nameEl.innerText = fileName || 'File';
-        
-        const sizeEl = document.createElement('div');
-        sizeEl.className = 'file-size';
-        sizeEl.innerText = fileSize ? formatFileSize(fileSize) : '';
-        
-        info.appendChild(nameEl);
-        if (fileSize) info.appendChild(sizeEl);
-        
-        a.appendChild(icon);
-        a.appendChild(info);
-        return a;
+    notConnectedPlaceholder.style.display = hasChats ? 'none' : 'flex';
+    updateTabTitle();
+}
+
+function loadChatHistoryForPeer(peerId) {
+    const chat = activeChats.get(peerId);
+    if (!chat || !chatMessagesDiv) return;
+    chatMessagesDiv.innerHTML = '';
+    lastDateLabel = '';
+    reactionsStore.clear();
+    typingIndicatorEl = null;
+
+    if (chat.history && chat.history.length) {
+        chat.history.forEach(item => {
+            const url = item.type === 'text' ? item.data : resolveHistoryItemUrl(item);
+            if (item.type !== 'text' && !url) return;
+            addMsgToChat(url, item.side, item.type, item.time, item.msgId, item.fileName, item.fileSize, item.mimeType);
+        });
+    }
+    setTimeout(() => {
+        if (chatMessagesDiv) chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight;
+    }, 100);
+}
+
+function linkify(inputText) {
+    if (!inputText) return '';
+    const escaped = escapeHtml(inputText);
+    const re1 = /(\b(https?|ftp):\/\/[-A-Z0-9+&@#\/%?=~_|!:,.;]*[-A-Z0-9+&@#\/%=~_|])/gim;
+    const re2 = /(^|[^\/])(www\.[\S]+(\b|$))/gim;
+    return escaped
+        .replace(re1, '<a href="$1" target="_blank" rel="noopener noreferrer" style="color: #61afef; text-decoration: underline;">$1</a>')
+        .replace(re2, '$1<a href="http://$2" target="_blank" rel="noopener noreferrer" style="color: #61afef; text-decoration: underline;">$2</a>');
+}
+
+function createFileAttachmentElement(dataUrl, fileName, fileSize) {
+    const a = document.createElement('a');
+    a.className = 'file-attachment';
+    a.href = dataUrl;
+    a.download = fileName || 'file';
+
+    const icon = document.createElement('span');
+    icon.className = 'file-icon';
+    icon.innerText = '⛘';
+
+    const info = document.createElement('div');
+    info.className = 'file-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'file-name';
+    nameEl.innerText = fileName || 'File';
+
+    const sizeEl = document.createElement('div');
+    sizeEl.className = 'file-size';
+    sizeEl.innerText = fileSize ? formatFileSize(fileSize) : '';
+
+    info.appendChild(nameEl);
+    if (fileSize) info.appendChild(sizeEl);
+
+    a.appendChild(icon);
+    a.appendChild(info);
+    return a;
+}
+
+function addMsgToChat(data, side, type, savedTime = null, existingMsgId = null, fileName = null, fileSize = null, mimeType = null) {
+    const container = chatMessagesDiv;
+    if (!container) return;
+
+    const now = savedTime ? new Date(savedTime) : new Date();
+    const currentDateLabel = now.toLocaleDateString('en-US', { day: 'numeric', month: 'long' });
+    if (currentDateLabel !== lastDateLabel) {
+        const dateDiv = document.createElement('div');
+        dateDiv.className = 'date-divider';
+        dateDiv.innerText = currentDateLabel;
+        container.appendChild(dateDiv);
+        lastDateLabel = currentDateLabel;
     }
 
-    function getFileIcon(fileName) {
-        return '⛘';
-    }
+    const msgId = existingMsgId || `msg_${Date.now()}_${Math.random()}`;
+    const msgDiv = document.createElement('div');
+    msgDiv.className = `msg ${side === 'my' ? 'my' : 'other'}`;
+    msgDiv.setAttribute('data-msg-id', msgId);
 
-    function addMsgToChat(data, side, type, savedTime = null, existingMsgId = null, fileName = null, fileSize = null, mimeType = null) {
-        const container = chatMessagesDiv;
-        if (!container) return;
-        
-        const now = savedTime ? new Date(savedTime) : new Date();
-        const dateOptions = { day: 'numeric', month: 'long' };
-        const currentDateLabel = now.toLocaleDateString('en-US', dateOptions);
-        if (currentDateLabel !== lastDateLabel) {
-            const dateDiv = document.createElement('div'); 
-            dateDiv.className = 'date-divider'; 
-            dateDiv.innerText = currentDateLabel;
-            container.appendChild(dateDiv);
-            lastDateLabel = currentDateLabel;
-        }
-        
-        const msgId = existingMsgId || `msg_${Date.now()}_${Math.random()}`;
-        const msgDiv = document.createElement('div'); 
-        msgDiv.className = `msg ${side === 'my' ? 'my' : 'other'}`;
-        msgDiv.setAttribute('data-msg-id', msgId);
-        
-        const content = document.createElement('div');
-        if (type === 'text') {
-            content.innerHTML = linkify(data);
-        }
-        else if (type === 'image') { 
-            const img = document.createElement('img'); 
-            img.src = data; 
-            content.appendChild(img); 
-        }
-        else if (type === 'audio') { 
-            const audioEl = document.createElement('audio'); 
-            audioEl.controls = true; 
-            audioEl.src = data; 
-            content.appendChild(audioEl); 
-        }
-        else if (type === 'video') {
-            const videoEl = document.createElement('video');
-            videoEl.controls = true;
-            videoEl.src = data;
-            content.appendChild(videoEl);
-        }
-        else if (type === 'file') {
-            content.appendChild(createFileAttachmentElement(data, fileName, fileSize));
-        }
-        msgDiv.appendChild(content);
-        
-        const timeDiv = document.createElement('div'); 
-        timeDiv.className = 'msg-time';
-        timeDiv.innerText = `${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')}`;
-        msgDiv.appendChild(timeDiv);
-        
-        container.appendChild(msgDiv);
-        
-        const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 100;
-        if (side === 'my' || wasNearBottom) container.scrollTop = container.scrollHeight;
-        
-        if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-        
-        const isMyMessage = (side === 'my');
-        msgDiv.addEventListener('contextmenu', (e) => {
+    const content = document.createElement('div');
+    if (type === 'text') content.innerHTML = linkify(data);
+    else if (type === 'image') {
+        const img = document.createElement('img');
+        img.src = data;
+        content.appendChild(img);
+    } else if (type === 'audio') {
+        const audioEl = document.createElement('audio');
+        audioEl.controls = true;
+        audioEl.src = data;
+        content.appendChild(audioEl);
+    } else if (type === 'video') {
+        const videoEl = document.createElement('video');
+        videoEl.controls = true;
+        videoEl.src = data;
+        content.appendChild(videoEl);
+    } else if (type === 'file') {
+        content.appendChild(createFileAttachmentElement(data, fileName, fileSize));
+    }
+    msgDiv.appendChild(content);
+
+    const timeDiv = document.createElement('div');
+    timeDiv.className = 'msg-time';
+    timeDiv.innerText = `${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')}`;
+    msgDiv.appendChild(timeDiv);
+
+    container.appendChild(msgDiv);
+
+    const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 100;
+    if (side === 'my' || wasNearBottom) container.scrollTop = container.scrollHeight;
+
+    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
+
+    const isMyMessage = (side === 'my');
+    msgDiv.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        showReactionPicker(msgDiv, msgId, isMyMessage);
+        return false;
+    });
+    let lastTap = 0;
+    msgDiv.addEventListener('touchstart', (e) => {
+        const nowMs = Date.now();
+        if (nowMs - lastTap < 300 && nowMs - lastTap > 0) {
             e.preventDefault();
             showReactionPicker(msgDiv, msgId, isMyMessage);
-            return false;
-        });
-        let lastTap = 0;
-        msgDiv.addEventListener('touchstart', (e) => {
-            const currentTime = new Date().getTime();
-            const tapLength = currentTime - lastTap;
-            if (tapLength < 300 && tapLength > 0) {
-                e.preventDefault();
-                showReactionPicker(msgDiv, msgId, isMyMessage);
-            }
-            lastTap = currentTime;
-        });
-        
-        if (side === 'other' && !savedTime) { 
-            playMsgSound();
         }
-        
-        setTimeout(() => checkScrollPosition(), 50);
-    }
-    
-    function showReactionPicker(msgElement, msgId, isMyMessage) {
-        if (activeReactionPicker) { activeReactionPicker.remove(); activeReactionPicker = null; }
-        const picker = document.createElement('div');
-        picker.className = 'reaction-picker';
-        
-        const reactions = [
-            'image/emo1.png', 
-            'image/emo2.png', 
-            'image/emo3.png', 
-            'image/emo4.png', 
-            'image/emo5.png', 
-            'image/emo6.png'
-        ];
-        
-        reactions.forEach(imgPath => {
-            const span = document.createElement('span');
-            span.className = 'reaction-emoji';
-            const img = document.createElement('img');
-            img.src = imgPath;
-            img.draggable = false;
-            span.appendChild(img);
-            
-            span.onclick = (e) => {
-                e.stopPropagation();
-                sendReactionToggle(msgId, imgPath);
-                picker.remove();
-                activeReactionPicker = null;
-            };
-            picker.appendChild(span);
-        });
-        
-        const rect = msgElement.getBoundingClientRect();
-        const viewportHeight = window.innerHeight;
-        const viewportWidth = window.innerWidth;
-        let top = rect.top - 50;
-        if (top < 10) top = rect.bottom + 10;
-        if (top + 60 > viewportHeight) top = viewportHeight - 70;
-        if (top < 0) top = 5;
-        
-        let left;
-        if (isMyMessage) {
-            left = rect.left - 230 - 8;
-            if (left < 5) left = rect.right + 2;
-        } else {
-            left = rect.right - 28;
-            if (left + 230 > viewportWidth) left = rect.left - 230 - 2;
-        }
-        if (left < 5) left = 5;
-        if (left + 230 > viewportWidth) left = viewportWidth - 235;
-        
-        picker.style.cssText = `position:fixed; top:${top}px; left:${left}px; z-index:1000;`;
-        document.body.appendChild(picker);
-        activeReactionPicker = picker;
-        
-        const closePicker = (e) => {
-            if (picker && !picker.contains(e.target)) {
-                picker.remove();
-                activeReactionPicker = null;
-                document.removeEventListener('click', closePicker);
-            }
-        };
-        setTimeout(() => document.addEventListener('click', closePicker), 10);
-    }
-    
-    function sendReactionToggle(msgId, emoji) {
-        if (!currentConn || !currentConn.open) return;
-        currentConn.send({ type: 'reaction_toggle', msgId: msgId, emoji: emoji });
-        if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-        const store = reactionsStore.get(msgId);
-        store.my = (store.my === emoji) ? null : emoji;
-        updateReactionsUI(msgId);
-    }
-    
-    function handlePeerReaction(msgId, emoji) {
-        if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-        const store = reactionsStore.get(msgId);
-        store.peer = (store.peer === emoji) ? null : emoji;
-        updateReactionsUI(msgId);
-    }
-    
-    function updateReactionsUI(msgId) {
-        const targetMsg = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
-        if (!targetMsg) return;
-        let reactionsContainer = targetMsg.querySelector('.reactions-container');
-        if (reactionsContainer) reactionsContainer.remove();
-        
-        const store = reactionsStore.get(msgId);
-        if (!store) return;
-        
-        reactionsContainer = document.createElement('div');
-        reactionsContainer.className = 'reactions-container';
-        
-        const createImgHTML = (path) => `<img src="${path}" draggable="false">`;
+        lastTap = nowMs;
+    });
 
-        if (store.my && store.peer && store.my === store.peer) {
+    setTimeout(() => checkScrollPosition(), 50);
+}
+
+function showReactionPicker(msgElement, msgId, isMyMessage) {
+    if (activeReactionPicker) { activeReactionPicker.remove(); activeReactionPicker = null; }
+    const picker = document.createElement('div');
+    picker.className = 'reaction-picker';
+
+    const reactions = [
+        'image/emo1.png', 'image/emo2.png', 'image/emo3.png',
+        'image/emo4.png', 'image/emo5.png', 'image/emo6.png'
+    ];
+
+    reactions.forEach(imgPath => {
+        const span = document.createElement('span');
+        span.className = 'reaction-emoji';
+        const img = document.createElement('img');
+        img.src = imgPath;
+        img.draggable = false;
+        span.appendChild(img);
+        span.onclick = (e) => {
+            e.stopPropagation();
+            sendReactionToggle(msgId, imgPath);
+            picker.remove();
+            activeReactionPicker = null;
+        };
+        picker.appendChild(span);
+    });
+
+    const rect = msgElement.getBoundingClientRect();
+    const viewportHeight = window.innerHeight;
+    const viewportWidth = window.innerWidth;
+    let top = rect.top - 50;
+    if (top < 10) top = rect.bottom + 10;
+    if (top + 60 > viewportHeight) top = viewportHeight - 70;
+    if (top < 0) top = 5;
+
+    let left = isMyMessage ? rect.left - 238 : rect.right - 28;
+    if (isMyMessage && left < 5) left = rect.right + 2;
+    if (!isMyMessage && left + 230 > viewportWidth) left = rect.left - 232;
+    if (left < 5) left = 5;
+    if (left + 230 > viewportWidth) left = viewportWidth - 235;
+
+    picker.style.cssText = `position:fixed; top:${top}px; left:${left}px; z-index:1000;`;
+    document.body.appendChild(picker);
+    activeReactionPicker = picker;
+
+    const closePicker = (e) => {
+        if (picker && !picker.contains(e.target)) {
+            picker.remove();
+            activeReactionPicker = null;
+            document.removeEventListener('click', closePicker);
+        }
+    };
+    setTimeout(() => document.addEventListener('click', closePicker), 10);
+}
+
+function sendReactionToggle(msgId, emoji) {
+    if (!currentConn || !currentConn.open) return;
+    currentConn.send({ type: 'reaction_toggle', msgId, emoji });
+    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
+    const store = reactionsStore.get(msgId);
+    store.my = (store.my === emoji) ? null : emoji;
+    updateReactionsUI(msgId);
+}
+
+function handlePeerReaction(msgId, emoji) {
+    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
+    const store = reactionsStore.get(msgId);
+    store.peer = (store.peer === emoji) ? null : emoji;
+    updateReactionsUI(msgId);
+}
+
+function updateReactionsUI(msgId) {
+    const targetMsg = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
+    if (!targetMsg) return;
+    const old = targetMsg.querySelector('.reactions-container');
+    if (old) old.remove();
+
+    const store = reactionsStore.get(msgId);
+    if (!store) return;
+
+    const reactionsContainer = document.createElement('div');
+    reactionsContainer.className = 'reactions-container';
+    const imgHTML = (path) => `<img src="${path}" draggable="false">`;
+
+    if (store.my && store.peer && store.my === store.peer) {
+        const badge = document.createElement('div');
+        badge.className = 'reaction-badge my-reaction';
+        badge.innerHTML = `${imgHTML(store.my)} <span class="reaction-count">2</span>`;
+        badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.my); };
+        reactionsContainer.appendChild(badge);
+    } else {
+        if (store.my) {
             const badge = document.createElement('div');
             badge.className = 'reaction-badge my-reaction';
-            badge.innerHTML = `${createImgHTML(store.my)} <span class="reaction-count">2</span>`;
+            badge.innerHTML = imgHTML(store.my);
             badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.my); };
             reactionsContainer.appendChild(badge);
-        } else {
-            if (store.my) {
-                const badge = document.createElement('div');
-                badge.className = 'reaction-badge my-reaction';
-                badge.innerHTML = createImgHTML(store.my);
-                badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.my); };
-                reactionsContainer.appendChild(badge);
-            }
-            if (store.peer) {
-                const badge = document.createElement('div');
-                badge.className = 'reaction-badge';
-                badge.innerHTML = createImgHTML(store.peer);
-                badge.onclick = (e) => { 
-                    e.stopPropagation(); 
-                    sendReactionToggle(msgId, store.peer); 
-                };
-                reactionsContainer.appendChild(badge);
-            }
         }
-        if (reactionsContainer.children.length > 0) targetMsg.appendChild(reactionsContainer);
-    }
-
-    // ====== TYPING INDICATOR FUNCTIONS ======
-    function getOrCreateTypingIndicator() {
-        if (typingIndicatorEl && typingIndicatorEl.parentNode) return typingIndicatorEl;
-        
-        typingIndicatorEl = document.createElement('div');
-        typingIndicatorEl.className = 'typing-indicator';
-        typingIndicatorEl.innerHTML = '<span></span><span></span><span></span>';
-        typingIndicatorEl.setAttribute('data-typing', 'true');
-        return typingIndicatorEl;
-    }
-
-    function showTypingIndicator() {
-        const container = chatMessagesDiv;
-        if (!container) return;
-        
-        if (hideTypingTimeout) {
-            clearTimeout(hideTypingTimeout);
-            hideTypingTimeout = null;
-        }
-        
-        const indicator = getOrCreateTypingIndicator();
-        const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 150;
-        
-        if (!indicator.parentNode) {
-            container.appendChild(indicator);
-        }
-        indicator.classList.add('visible');
-        
-        if (wasNearBottom) {
-            container.scrollTop = container.scrollHeight;
-        }
-        checkScrollPosition();
-    }
-
-    function hideTypingIndicator() {
-        if (!typingIndicatorEl) return;
-        typingIndicatorEl.classList.remove('visible');
-        if (hideTypingTimeout) clearTimeout(hideTypingTimeout);
-        hideTypingTimeout = setTimeout(() => {
-            if (typingIndicatorEl && typingIndicatorEl.parentNode) {
-                typingIndicatorEl.remove();
-            }
-            typingIndicatorEl = null;
-        }, 300);
-    }
-
-    function notifyTyping() {
-        if (!currentConn || !currentConn.open) return;
-        
-        currentConn.send({ type: 'typing', isTyping: true });
-        
-        if (myTypingTimeout) clearTimeout(myTypingTimeout);
-        myTypingTimeout = setTimeout(() => {
-            if (currentConn && currentConn.open) {
-                currentConn.send({ type: 'typing', isTyping: false });
-            }
-        }, 1500);
-    }
-
-    function handlePeerTyping(isTyping) {
-        peerIsTyping = isTyping;
-        if (isTyping) {
-            showTypingIndicator();
-        } else {
-            hideTypingIndicator();
+        if (store.peer) {
+            const badge = document.createElement('div');
+            badge.className = 'reaction-badge';
+            badge.innerHTML = imgHTML(store.peer);
+            badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.peer); };
+            reactionsContainer.appendChild(badge);
         }
     }
+    if (reactionsContainer.children.length > 0) targetMsg.appendChild(reactionsContainer);
+}
 
-    function checkActiveChatState() {
-        const wrapper = document.getElementById('activeChatWrapper');
-        const placeholder = document.getElementById('noActiveChatPlaceholder');
-        if (!wrapper || !placeholder) return;
+function getOrCreateTypingIndicator() {
+    if (typingIndicatorEl && typingIndicatorEl.parentNode) return typingIndicatorEl;
+    typingIndicatorEl = document.createElement('div');
+    typingIndicatorEl.className = 'typing-indicator';
+    typingIndicatorEl.innerHTML = '<span></span><span></span><span></span>';
+    typingIndicatorEl.setAttribute('data-typing', 'true');
+    return typingIndicatorEl;
+}
 
-        if (isDesktop) {
-            if (currentChatPeer) {
-                wrapper.style.display = 'flex';
-                placeholder.style.display = 'none';
-            } else {
-                wrapper.style.display = 'none';
-                placeholder.style.display = 'flex';
-            }
-        } else {
-            placeholder.style.display = 'none';
-            wrapper.style.display = 'flex';
+function showTypingIndicator() {
+    const container = chatMessagesDiv;
+    if (!container) return;
+    if (hideTypingTimeout) { clearTimeout(hideTypingTimeout); hideTypingTimeout = null; }
+    const indicator = getOrCreateTypingIndicator();
+    const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 150;
+    if (!indicator.parentNode) container.appendChild(indicator);
+    indicator.classList.add('visible');
+    if (wasNearBottom) container.scrollTop = container.scrollHeight;
+    checkScrollPosition();
+}
+
+function hideTypingIndicator() {
+    if (!typingIndicatorEl) return;
+    typingIndicatorEl.classList.remove('visible');
+    if (hideTypingTimeout) clearTimeout(hideTypingTimeout);
+    hideTypingTimeout = setTimeout(() => {
+        if (typingIndicatorEl && typingIndicatorEl.parentNode) typingIndicatorEl.remove();
+        typingIndicatorEl = null;
+    }, 300);
+}
+
+function notifyTyping() {
+    if (!currentConn || !currentConn.open) return;
+    currentConn.send({ type: 'typing', isTyping: true });
+    if (myTypingTimeout) clearTimeout(myTypingTimeout);
+    myTypingTimeout = setTimeout(() => {
+        if (currentConn && currentConn.open) currentConn.send({ type: 'typing', isTyping: false });
+    }, 1500);
+}
+
+function handlePeerTyping(isTyping) {
+    peerIsTyping = isTyping;
+    if (isTyping) showTypingIndicator();
+    else hideTypingIndicator();
+}
+
+function checkActiveChatState() {
+    const wrapper = document.getElementById('activeChatWrapper');
+    const placeholder = document.getElementById('noActiveChatPlaceholder');
+    if (!wrapper || !placeholder) return;
+    if (isDesktop) {
+        wrapper.style.display = currentChatPeer ? 'flex' : 'none';
+        placeholder.style.display = currentChatPeer ? 'none' : 'flex';
+    } else {
+        placeholder.style.display = 'none';
+        wrapper.style.display = 'flex';
+    }
+}
+
+function switchToChatMode() {
+    if (!isDesktop) {
+        homeScreen.classList.add('chat-open');
+        chatScreen.classList.add('chat-visible');
+    }
+    checkActiveChatState();
+    setTimeout(() => {
+        document.getElementById('msgInput').focus();
+        if (chatMessagesDiv) {
+            chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight;
+            setTimeout(() => checkScrollPosition(), 100);
         }
-    }
+    }, 200);
+}
 
-    function switchToChatMode() {
-        isChatOpen = true;
-        if (!isDesktop) {
-            homeScreen.classList.add('chat-open');
-            chatScreen.classList.add('chat-visible');
-        }
-        checkActiveChatState();
-        setTimeout(() => {
-            document.getElementById('msgInput').focus();
-            if (chatMessagesDiv) {
-                chatMessagesDiv.scrollTop = chatMessagesDiv.scrollHeight;
-                setTimeout(() => checkScrollPosition(), 100);
-            }
-        }, 200);
+function switchToHomeMode() {
+    hideTypingIndicator();
+    peerIsTyping = false;
+    if (myTypingTimeout) clearTimeout(myTypingTimeout);
+    if (!isDesktop) {
+        homeScreen.classList.remove('chat-open');
+        chatScreen.classList.remove('chat-visible');
+    } else {
+        currentChatPeer = null;
+        currentConn = null;
     }
-    
-    function switchToHomeMode() {
-        isChatOpen = false;
-        hideTypingIndicator();
-        peerIsTyping = false;
-        if (myTypingTimeout) clearTimeout(myTypingTimeout);
-        if (!isDesktop) {
-            homeScreen.classList.remove('chat-open');
-            chatScreen.classList.remove('chat-visible');
-        } else {
-            currentChatPeer = null;
-            currentConn = null;
-        }
-        checkActiveChatState();
-        updateChatsListUI();
-    }
-    
-    function checkScrollPosition() {
-        if (!chatMessagesDiv) return;
-        const isNearBottom = chatMessagesDiv.scrollHeight - chatMessagesDiv.scrollTop - chatMessagesDiv.clientHeight < 100;
-        if (!isNearBottom && !isUserScrolling) scrollDownBtn.classList.add('visible');
-        else scrollDownBtn.classList.remove('visible');
-    }
-    
-    function scrollToBottom() {
-        if (!chatMessagesDiv) return;
-        chatMessagesDiv.scrollTo({ top: chatMessagesDiv.scrollHeight, behavior: 'smooth' });
-        scrollDownBtn.classList.remove('visible');
-        isUserScrolling = false;
-    }
-    
-    function onChatScroll() {
-        isUserScrolling = true;
-        if (scrollTimeout) clearTimeout(scrollTimeout);
-        scrollTimeout = setTimeout(() => { isUserScrolling = false; checkScrollPosition(); }, 150);
-        checkScrollPosition();
-    }
-    
-    function setupConnectionForPeer(peerId, connection) {
-        const chat = activeChats.get(peerId);
-        if (!chat) return;
-        chat.conn = connection;
-        
-        connection.on('open', () => {
-            connection.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
+    checkActiveChatState();
+    updateChatsListUI();
+}
 
-            if (currentChatPeer === peerId) {
-                currentConn = connection;
-                updateStatus(`CHAT WITH: ${chat.nick}`, '#559b61');
-            }
-        });
-        
-        connection.on('data', (payload) => {
-            const chatData = activeChats.get(peerId);
-            if (!chatData) return;
-            
-            if (payload.type === 'profile') {
-                chatData.nick = payload.nick;
-                chatData.avatar = payload.avatar;
-                chatData.status = payload.status || 'online';
-                const savedDisplay = localStorage.getItem(`display_name_${peerId}`);
-                chatData.displayName = savedDisplay || chatData.nick;
-                saveAllChats();
-                updatePeerStatusUI(peerId, chatData.status);
-                if (currentChatPeer === peerId) {
-                    peerNickChat.innerText = chatData.displayName;
-                    peerAvatarChat.src = chatData.avatar;
-                    const statusDot = document.getElementById('peerStatusDot');
-                    if (statusDot) statusDot.className = `status-dot ${chatData.status === 'online' ? 'online' : 'offline'}`;
-                }
-                updateChatsListUI();
-            } else if (payload.type === 'text' || payload.type === 'image' || 
-                       payload.type === 'audio' || payload.type === 'video' || 
-                       payload.type === 'file') {
-                
-                chatData.lastMessage = payload.type === 'text' ? 
-                    (payload.data.length > 30 ? payload.data.substring(0,27)+'...' : payload.data) : 
-                    payload.type === 'image' ? '✿ Photo' :
-                    payload.type === 'audio' ? '♪ Voice' :
-                    payload.type === 'video' ? '▶︎ Video' :
-                    `⛘ ${payload.fileName || 'File'}`;
-                
-                if (currentChatPeer !== peerId) chatData.unreadCount = (chatData.unreadCount || 0) + 1;
-                if (!chatData.history) chatData.history = [];
-                
-                const exists = chatData.history.some(m => m.msgId === payload.msgId);
-                if (!exists) {
-                    chatData.history.push({ 
-                        data: payload.data, 
-                        side: 'other', 
-                        type: payload.type, 
-                        time: Date.now(), 
-                        msgId: payload.msgId,
-                        fileName: payload.fileName || null,
-                        fileSize: payload.fileSize || null,
-                        mimeType: payload.mimeType || null
-                    });
-                    if (chatData.history.length > 50) chatData.history.shift();
-                    saveAllChats();
-                    
-                    if (currentChatPeer === peerId) {
-                        hideTypingIndicator();
-                        addMsgToChat(payload.data, 'other', payload.type, null, payload.msgId, payload.fileName, payload.fileSize, payload.mimeType);
-                        playMsgSound();
-                        showNotification(
-                            chatData.displayName || chatData.nick,
-                            buildNotificationBody(payload, chatData),
-                            chatData.avatar
-                        );
-                    } else {
-                        updateChatsListUI();
-                        showNotification(
-                            chatData.displayName || chatData.nick,
-                            buildNotificationBody(payload, chatData),
-                            chatData.avatar
-                        );
-                    }
-                    updateTabTitle();
-                }
-            } else if (payload.type === 'reaction_toggle') {
-                if (currentChatPeer === peerId) handlePeerReaction(payload.msgId, payload.emoji);
-            } else if (payload.type === 'typing') {
-                if (currentChatPeer === peerId) {
-                    handlePeerTyping(!!payload.isTyping);
-                }
-            } else if (payload.type === 'peer_closed_chat') {
-                removeChat(peerId);
-            } else if (payload.type === 'call_rejected') {
-                if (currentCall) {
-                    currentCall.close();
-                    currentCall = null;
-                }
-                closeCallModal();
-            }
-        });
-        
-        connection.on('close', () => {
-            const chatData = activeChats.get(peerId);
-            if (chatData) {
-                chatData.status = 'offline';
-                updatePeerStatusUI(peerId, 'offline');
-                saveAllChats();
-                updateChatsListUI();
-                if (currentChatPeer === peerId) updateStatus('OFFLINE', '#aa5555');
-            }
-            if (currentChatPeer === peerId) hideTypingIndicator();
-        });
-    }
-    
-    function updatePeerStatusUI(peerId, status) {
-        const dot = document.getElementById(`status-dot-${peerId}`);
-        if (dot) dot.className = `status-dot ${status === 'online' ? 'online' : 'offline'}`;
+function checkScrollPosition() {
+    if (!chatMessagesDiv) return;
+    const isNearBottom = chatMessagesDiv.scrollHeight - chatMessagesDiv.scrollTop - chatMessagesDiv.clientHeight < 100;
+    if (!isNearBottom && !isUserScrolling) scrollDownBtn.classList.add('visible');
+    else scrollDownBtn.classList.remove('visible');
+}
+
+function scrollToBottom() {
+    if (!chatMessagesDiv) return;
+    chatMessagesDiv.scrollTo({ top: chatMessagesDiv.scrollHeight, behavior: 'smooth' });
+    scrollDownBtn.classList.remove('visible');
+    isUserScrolling = false;
+}
+
+function onChatScroll() {
+    isUserScrolling = true;
+    if (scrollTimeout) clearTimeout(scrollTimeout);
+    scrollTimeout = setTimeout(() => { isUserScrolling = false; checkScrollPosition(); }, 150);
+    checkScrollPosition();
+}
+
+function setupConnectionForPeer(peerId, connection) {
+    const chat = activeChats.get(peerId);
+    if (!chat) return;
+    chat.conn = connection;
+
+    connection.on('open', () => {
+        connection.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
         if (currentChatPeer === peerId) {
-            const chatDot = document.getElementById('peerStatusDot');
-            if (chatDot) chatDot.className = `status-dot ${status === 'online' ? 'online' : 'offline'}`;
+            currentConn = connection;
+            updateStatus(`CHAT WITH: ${chat.nick}`, '#559b61');
         }
+    });
+
+    connection.on('data', async (payload) => {
+        const chatData = activeChats.get(peerId);
+        if (!chatData && payload.type !== 'peer_closed_chat') return;
+
+        if (payload.type === 'profile') {
+            chatData.nick = payload.nick;
+            chatData.avatar = payload.avatar;
+            chatData.status = payload.status || 'online';
+            const savedDisplay = localStorage.getItem(`display_name_${peerId}`);
+            chatData.displayName = savedDisplay || chatData.nick;
+            await saveAllChats();
+            updatePeerStatusUI(peerId, chatData.status);
+            if (currentChatPeer === peerId) {
+                peerNickChat.innerText = chatData.displayName;
+                peerAvatarChat.src = chatData.avatar;
+                const statusDot = document.getElementById('peerStatusDot');
+                if (statusDot) statusDot.className = `status-dot ${chatData.status === 'online' ? 'online' : 'offline'}`;
+            }
+            updateChatsListUI();
+        } else if (payload.type === 'file_start') {
+            await handleIncomingFileStart(peerId, payload);
+        } else if (payload.type === 'file_chunk') {
+            await handleIncomingFileChunk(peerId, connection, payload);
+        } else if (payload.type === 'file_chunk_ack') {
+            await handleIncomingFileChunkAck(payload);
+        } else if (payload.type === 'file_ack') {
+            await handleIncomingFileAck(payload);
+        } else if (['text', 'image', 'audio', 'video', 'file'].includes(payload.type)) {
+            const msgTime = Date.now();
+            const lastLabel = formatLastMessageLabel(payload.type, payload.data, payload.fileName);
+            const exists = Array.isArray(chatData.history) && chatData.history.some(m => m.msgId === payload.msgId);
+
+            if (!exists) {
+                const histItem = {
+                    data: payload.data,
+                    blob: null,
+                    side: 'other',
+                    type: payload.type,
+                    time: msgTime,
+                    msgId: payload.msgId,
+                    fileName: payload.fileName || null,
+                    fileSize: payload.fileSize || null,
+                    mimeType: payload.mimeType || null
+                };
+
+                await updateChatActivityAndSave(peerId, {
+                    lastMessage: lastLabel,
+                    historyItem: histItem,
+                    unreadDelta: currentChatPeer !== peerId ? 1 : 0
+                });
+
+                playMsgSound();
+
+                if (currentChatPeer === peerId) {
+                    hideTypingIndicator();
+                    addMsgToChat(payload.data, 'other', payload.type, msgTime, payload.msgId, payload.fileName, payload.fileSize, payload.mimeType);
+                }
+                showNotification(chatData.displayName || chatData.nick, buildNotificationBody(payload), chatData.avatar);
+                updateTabTitle();
+            }
+
+            if (payload.type !== 'text' && payload.msgId && connection.open) {
+                try {
+                    connection.send({ type: 'file_ack', msgId: payload.msgId });
+                } catch (e) {}
+            }
+        } else if (payload.type === 'reaction_toggle') {
+            if (currentChatPeer === peerId) handlePeerReaction(payload.msgId, payload.emoji);
+        } else if (payload.type === 'typing') {
+            if (currentChatPeer === peerId) handlePeerTyping(!!payload.isTyping);
+        } else if (payload.type === 'peer_closed_chat') {
+            handlePeerClosedChat(peerId, payload.nick);
+        } else if (payload.type === 'call_rejected') {
+            if (currentCall) { currentCall.close(); currentCall = null; }
+            closeCallModal();
+        }
+    });
+
+    connection.on('close', async () => {
+        const chatData = activeChats.get(peerId);
+        if (chatData) {
+            chatData.status = 'offline';
+            updatePeerStatusUI(peerId, 'offline');
+            await saveAllChats();
+            updateChatsListUI();
+            if (currentChatPeer === peerId) updateStatus('OFFLINE', '#aa5555');
+        }
+        if (currentChatPeer === peerId) hideTypingIndicator();
+    });
+}
+
+function updatePeerStatusUI(peerId, status) {
+    const dot = document.getElementById(`status-dot-${peerId}`);
+    if (dot) dot.className = `status-dot ${status === 'online' ? 'online' : 'offline'}`;
+    if (currentChatPeer === peerId) {
+        const chatDot = document.getElementById('peerStatusDot');
+        if (chatDot) chatDot.className = `status-dot ${status === 'online' ? 'online' : 'offline'}`;
     }
-    
-    function openChat(peerId) {
+}
+
+async function openChat(peerId) {
+    const chat = activeChats.get(peerId);
+    if (!chat) return;
+
+    hideTypingIndicator();
+    peerIsTyping = false;
+
+    currentChatPeer = peerId;
+    currentConn = chat.conn;
+
+    if ((!chat.conn || !chat.conn.open) && peer) {
+        const newConn = peer.connect(peerId);
+        chat.conn = newConn;
+        setupConnectionForPeer(peerId, newConn);
+        currentConn = newConn;
+    }
+
+    chat.unreadCount = 0;
+    await saveAllChats();
+    updateTabTitle();
+    loadChatHistoryForPeer(peerId);
+
+    peerNickChat.innerText = chat.displayName || chat.nick;
+    peerAvatarChat.src = chat.avatar || 'image/ava1.png';
+    const statusDot = document.getElementById('peerStatusDot');
+    if (statusDot) statusDot.className = `status-dot ${chat.status === 'online' ? 'online' : 'offline'}`;
+
+    updateStatus(`CHAT WITH: ${chat.nick}`, '#559b61');
+    updateChatsListUI();
+    switchToChatMode();
+}
+
+async function finalizeRemoveChat(peerId) {
+    pendingPeerCloseModals.delete(peerId);
+    const chat = activeChats.get(peerId);
+    if (!chat) {
+        await socDB.deleteChat(peerId);
+        updateChatsListUI();
+        updateTabTitle();
+        return;
+    }
+    if (chat.conn && chat.conn.open) {
+        try { chat.conn.close(); } catch (e) {}
+    }
+    if (chat.history) chat.history.forEach(m => reactionsStore.delete(m.msgId));
+    activeChats.delete(peerId);
+    await socDB.deleteChat(peerId);
+    if (currentChatPeer === peerId) {
+        currentChatPeer = null;
+        currentConn = null;
+        chatMessagesDiv.innerHTML = '';
+        lastDateLabel = '';
+        typingIndicatorEl = null;
+        updateStatus('ONLINE', '#da8f27');
+        switchToHomeMode();
+    }
+    updateChatsListUI();
+    updateTabTitle();
+}
+
+function handlePeerClosedChat(peerId, peerNick) {
+    if (pendingPeerCloseModals.has(peerId)) return;
+    pendingPeerCloseModals.add(peerId);
+
+    const chat = activeChats.get(peerId);
+    const label = escapeHtml(chat?.displayName || peerNick || peerId);
+    const overlay = document.getElementById('modal-overlay');
+
+    document.getElementById('modal-text').innerHTML =
+        `<b style="color:white; display:block; margin-bottom:8px;">Chat closed</b>` +
+        `${label} closed the chat. All messages will be removed.`;
+    const actionsDiv = document.getElementById('modal-actions');
+    actionsDiv.innerHTML = `<button class="modal-btn" id="peerClosedOkBtn" style="width:100%">OK</button>`;
+    showModalWithAnimation(overlay);
+
+    const okBtn = document.getElementById('peerClosedOkBtn');
+    okBtn.onclick = () => {
+        animateModalClose(overlay, () => finalizeRemoveChat(peerId));
+    };
+}
+
+function removeChat(peerId, force = false) {
+    const finalizeRemove = async () => {
         const chat = activeChats.get(peerId);
         if (!chat) return;
-        
-        hideTypingIndicator();
-        peerIsTyping = false;
-        
-        currentChatPeer = peerId;
-        currentConn = chat.conn;
-        
-        if (!chat.conn || !chat.conn.open) {
-            if (peer) {
-                const newConn = peer.connect(peerId);
-                chat.conn = newConn;
-                setupConnectionForPeer(peerId, newConn);
-                currentConn = newConn;
-            }
+        if (chat.conn && chat.conn.open) {
+            try { chat.conn.send({ type: 'peer_closed_chat', nick: myNick }); } catch (e) {}
         }
-        
-        chat.unreadCount = 0;
-        updateTabTitle();
-        loadChatHistoryForPeer(peerId);
-        
-        peerNickChat.innerText = chat.displayName || chat.nick;
-        peerAvatarChat.src = chat.avatar || 'image/ava1.png';
-        const statusDot = document.getElementById('peerStatusDot');
-        if (statusDot) statusDot.className = `status-dot ${chat.status === 'online' ? 'online' : 'offline'}`;
-        
-        updateStatus(`CHAT WITH: ${chat.nick}`, '#559b61');
-        updateChatsListUI();
-        switchToChatMode();
+        await finalizeRemoveChat(peerId);
+    };
+
+    if (force) { finalizeRemove(); return; }
+
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-text').innerHTML = `Close chat with ${escapeHtml(activeChats.get(peerId)?.displayName || peerId)}?<br><small style="color:#888;">All messages will be deleted</small>`;
+    const actionsDiv = document.getElementById('modal-actions');
+    actionsDiv.innerHTML = `<button class="modal-btn" id="confirmCloseNo">CANCEL</button><button class="modal-btn" id="confirmCloseYes">CLOSE</button>`;
+    showModalWithAnimation(overlay);
+
+    document.getElementById('confirmCloseNo').onclick = () => animateModalClose(overlay);
+    document.getElementById('confirmCloseYes').onclick = () => animateModalClose(overlay, finalizeRemove);
+}
+
+async function connectToPeer() {
+    if (!peer || peer.destroyed) { showAlert('Connection error: PeerJS is not initialized'); return; }
+    const friendNick = document.getElementById('peer-nick-input').value.trim();
+    if (!friendNick || friendNick.length < 3) { showAlert('Nickname must be at least 3 characters long'); return; }
+    if (!/^[A-Za-z0-9_]+$/.test(friendNick)) { showAlert('Only Latin letters (A-z), numbers (0-9), and underscores (_) are allowed'); return; }
+    if (friendNick === myNick) { showAlert('You cannot connect to yourself'); return; }
+    if (activeChats.has(friendNick)) { openChat(friendNick); return; }
+    if (activeChats.size >= 30) { showAlert('You can have a maximum of 30 open chats simultaneously'); return; }
+
+    updateStatus('CONNECTING...', '#b0b0b0');
+    const newConn = peer.connect(friendNick);
+    activeChats.set(friendNick, {
+        conn: newConn,
+        nick: friendNick,
+        avatar: 'image/ava1.png',
+        status: 'connecting',
+        displayName: friendNick,
+        unreadCount: 0,
+        lastMessage: '---',
+        lastActivity: Date.now(),
+        history: []
+    });
+    await saveAllChats();
+    setupConnectionForPeer(friendNick, newConn);
+    openChat(friendNick);
+}
+
+async function sendText() {
+    const input = document.getElementById('msgInput');
+    const text = input.value.trim();
+    if (!text || !currentChatPeer) return;
+
+    const peerId = currentChatPeer;
+    const msgId = `msg_${Date.now()}_${Math.random()}`;
+    const msgTime = Date.now();
+
+    if (currentConn && currentConn.open) {
+        currentConn.send({ type: 'text', data: text, msgId });
+        currentConn.send({ type: 'typing', isTyping: false });
+        if (myTypingTimeout) clearTimeout(myTypingTimeout);
     }
-    
-    function removeChat(peerId) {
-        const overlay = document.getElementById('modal-overlay');
-        document.getElementById('modal-text').innerHTML = `Close chat with ${escapeHtml(activeChats.get(peerId)?.displayName || peerId)}?<br><small style="color:#888;">All messages will be deleted</small>`;
-        const actionsDiv = document.getElementById('modal-actions');
-        actionsDiv.innerHTML = `<button class="modal-btn" id="confirmCloseNo">CANCEL</button><button class="modal-btn" id="confirmCloseYes">CLOSE</button>`;
-        showModalWithAnimation(overlay);
-        
-        document.getElementById('confirmCloseNo').onclick = () => {
-            animateModalClose(overlay);
-        };
-        
-        document.getElementById('confirmCloseYes').onclick = () => {
-            animateModalClose(overlay, () => {
-                const chat = activeChats.get(peerId);
-                if (chat) {
-                    if (chat.conn && chat.conn.open) {
-                        try { chat.conn.send({ type: 'peer_closed_chat', nick: myNick }); } catch(e) {}
-                        chat.conn.close();
-                    }
-                    if (chat.history) {
-                        chat.history.forEach(m => reactionsStore.delete(m.msgId));
-                    }
-                    activeChats.delete(peerId);
-                    saveAllChats();
-                    if (currentChatPeer === peerId) {
-                        currentChatPeer = null;
-                        currentConn = null;
-                        chatMessagesDiv.innerHTML = '';
-                        lastDateLabel = '';
-                        typingIndicatorEl = null;
-                        updateStatus('ONLINE', '#da8f27');
-                        switchToHomeMode();
-                    }
-                    updateChatsListUI();
-                    updateTabTitle();
-                }
-            });
-        };
-    }
-    
-    function connectToPeer() {
-        if (!peer || peer.destroyed) { 
-            showAlert("Connection error: PeerJS is not initialized"); 
-            return; 
-        }
-        
-        const friendNick = document.getElementById('peer-nick-input').value.trim();
-        
-        if (!friendNick || friendNick.length < 3) { 
-            showAlert("Nickname must be at least 3 characters long"); 
-            return; 
-        }
-        
-        const regex = /^[A-Za-z0-9_]+$/;
-        if (!regex.test(friendNick)) {
-            showAlert("Only Latin letters (A-z), numbers (0-9), and underscores (_) are allowed"); 
-            return; 
-        }
-        
-        if (friendNick === myNick) { 
-            showAlert("You cannot connect to yourself"); 
-            return; 
-        }
-        if (activeChats.has(friendNick)) { 
-            openChat(friendNick); 
-            return; 
-        }
-        if (activeChats.size >= 30) { 
-            showAlert("You can have a maximum of 30 open chats simultaneously"); 
-            return; 
-        }
-        
-        updateStatus('CONNECTING...', '#b0b0b0');
-        const newConn = peer.connect(friendNick);
-        activeChats.set(friendNick, {
-            conn: newConn,
-            nick: friendNick,
-            avatar: 'image/ava1.png',
-            status: 'connecting',
-            displayName: friendNick,
-            unreadCount: 0,
-            lastMessage: '---',
-            history: []
-        });
-        saveAllChats();
-        setupConnectionForPeer(friendNick, newConn);
-        openChat(friendNick);
-    }
-    
-    function sendText() {
-        const input = document.getElementById('msgInput');
-        const text = input.value.trim();
-        if (text === "") return;
-        
-        const msgId = `msg_${Date.now()}_${Math.random()}`;
-        
-        if (currentConn && currentConn.open) {
-            currentConn.send({ type: 'text', data: text, msgId: msgId });
-            currentConn.send({ type: 'typing', isTyping: false });
-            if (myTypingTimeout) clearTimeout(myTypingTimeout);
-        }
-        
-        addMsgToChat(text, 'my', 'text', null, msgId);
-        const chat = activeChats.get(currentChatPeer);
-        if (chat) {
-            chat.lastMessage = text.length > 30 ? text.substring(0,27)+'...' : text;
-            if (!chat.history) chat.history = [];
-            chat.history.push({ data: text, side: 'my', type: 'text', time: Date.now(), msgId: msgId });
-            if (chat.history.length > 50) chat.history.shift();
-            saveAllChats();
-            updateChatsListUI();
-        }
-        input.value = '';
-    }
-    
-    function getMessageTypeFromMime(mimeType) {
-        if (!mimeType) return 'file';
-        if (mimeType.startsWith('image/')) return 'image';
-        if (mimeType.startsWith('audio/')) return 'audio';
-        if (mimeType.startsWith('video/')) return 'video';
-        return 'file';
-    }
-    
-    function sendFile(file) {
-        if (!file) return;
-        
-        const MAX_FILE_SIZE = 10 * 1024 * 1024;
-        if (file.size > MAX_FILE_SIZE) {
-            showAlert(`File is too large (max 10 MB). Your file: ${formatFileSize(file.size)}`);
+
+    addMsgToChat(text, 'my', 'text', msgTime, msgId);
+    await updateChatActivityAndSave(peerId, {
+        lastMessage: formatLastMessageLabel('text', text),
+        historyItem: { data: text, blob: null, side: 'my', type: 'text', time: msgTime, msgId }
+    });
+    input.value = '';
+}
+
+function getMessageTypeFromMime(mimeType) {
+    if (!mimeType) return 'file';
+    if (mimeType.startsWith('image/')) return 'image';
+    if (mimeType.startsWith('audio/')) return 'audio';
+    if (mimeType.startsWith('video/')) return 'video';
+    return 'file';
+}
+
+// ====== CHUNKED P2P FILE TRANSFER ======
+const FILE_CHUNK_SIZE = 256 * 1024;
+const FILE_ACK_WINDOW = 4;
+const incomingFileTransfers = new Map();
+const outgoingFileTransfers = new Map();
+
+function getActiveConnForPeer(peerId) {
+    const chat = activeChats.get(peerId);
+    if (chat && chat.conn && chat.conn.open) return chat.conn;
+    if (currentChatPeer === peerId && currentConn && currentConn.open) return currentConn;
+    return null;
+}
+
+function waitForDataChannelDrain(conn) {
+    return new Promise((resolve) => {
+        const dc = conn && conn.dataChannel;
+        if (!dc || typeof dc.bufferedAmount !== 'number') {
+            resolve();
             return;
         }
-        
-        const msgId = `msg_${Date.now()}_${Math.random()}`;
-        const fileType = getMessageTypeFromMime(file.type);
-        const fileName = file.name || 'file';
-        const fileSize = file.size;
-        const mimeType = file.type || '';
-        
-        createUploadingMessage(msgId);
-        
-        const reader = new FileReader();
-        
-        reader.onprogress = (ev) => {
-            if (ev.lengthComputable) {
-                const percent = Math.round((ev.loaded / ev.total) * 100);
-                updateUploadProgress(msgId, percent);
-            }
-        };
-        
-        reader.onload = (ev) => {
-            updateUploadProgress(msgId, 100);
-            setTimeout(() => {
-                finishUploadMessage(msgId, ev.target.result, fileType, fileName, fileSize, mimeType);
-            }, 200);
-        };
-        
-        reader.onerror = () => {
-            failUploadMessage(msgId, "Read error");
-        };
-        
-        reader.readAsDataURL(file);
-    }
-    
-    function createUploadingMessage(msgId) {
-        const container = chatMessagesDiv;
-        if (!container) return;
-        
-        const now = new Date();
-        const dateOptions = { day: 'numeric', month: 'long' };
-        const currentDateLabel = now.toLocaleDateString('en-US', dateOptions);
-        if (currentDateLabel !== lastDateLabel) {
-            const dateDiv = document.createElement('div');
-            dateDiv.className = 'date-divider';
-            dateDiv.innerText = currentDateLabel;
-            container.appendChild(dateDiv);
-            lastDateLabel = currentDateLabel;
+        const threshold = FILE_CHUNK_SIZE * 4;
+        if (dc.bufferedAmount <= threshold) {
+            resolve();
+            return;
         }
-        
-        const msgDiv = document.createElement('div');
-        msgDiv.className = 'msg my uploading';
-        msgDiv.setAttribute('data-msg-id', msgId);
-        msgDiv.setAttribute('data-uploading', 'true');
-        
-        msgDiv.innerHTML = `
-            <div class="upload-progress">
-                <div class="upload-progress-bar-wrapper">
-                    <div class="upload-progress-bar" style="width: 0%;"></div>
-                </div>
-                <div class="upload-progress-text">0%</div>
-            </div>
-            <div class="msg-time">${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')}</div>
-        `;
-        
-        container.appendChild(msgDiv);
-        container.scrollTop = container.scrollHeight;
+        const check = () => {
+            if (!conn.open || dc.bufferedAmount <= threshold) resolve();
+            else setTimeout(check, 30);
+        };
+        setTimeout(check, 30);
+    });
+}
+
+async function sendFile(file) {
+    if (!file) return;
+    const MAX_FILE_SIZE = 30 * 1024 * 1024;
+    if (file.size > MAX_FILE_SIZE) {
+        showAlert(`File is too large (max 30 MB). Your file: ${formatFileSize(file.size)}`);
+        return;
     }
-    
-    function updateUploadProgress(msgId, percent) {
-        const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
-        if (!msgDiv) return;
-        const bar = msgDiv.querySelector('.upload-progress-bar');
-        const text = msgDiv.querySelector('.upload-progress-text');
-        if (bar) bar.style.width = percent + '%';
-        if (text) text.innerText = percent + '%';
+
+    const peerId = currentChatPeer;
+    if (!peerId) return;
+    const conn = getActiveConnForPeer(peerId);
+    if (!conn) {
+        showAlert('Peer is offline or not connected');
+        return;
     }
-    
-    function finishUploadMessage(msgId, dataUrl, fileType, fileName, fileSize, mimeType) {
-        const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
-        if (!msgDiv) return;
-        
-        if (currentConn && currentConn.open) {
+
+    const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const fileType = getMessageTypeFromMime(file.type);
+    const fileName = file.name || 'file';
+    const fileSize = file.size;
+    const mimeType = file.type || 'application/octet-stream';
+    const totalChunks = Math.max(1, Math.ceil(fileSize / FILE_CHUNK_SIZE));
+    const msgTime = Date.now();
+
+    createUploadingMessage(msgId);
+    updateUploadProgress(msgId, 0);
+
+    await updateChatActivityAndSave(peerId, {
+        lastMessage: formatLastMessageLabel(fileType, '', fileName),
+        historyItem: {
+            data: null,
+            blob: file,
+            side: 'my',
+            type: fileType,
+            time: msgTime,
+            msgId,
+            fileName,
+            fileSize,
+            mimeType
+        }
+    });
+
+    const previewUrl = (fileType === 'image' || fileType === 'audio' || fileType === 'video')
+        ? trackObjectUrl(URL.createObjectURL(file))
+        : '';
+
+    const state = {
+        msgId,
+        peerId,
+        file,
+        fileType,
+        fileName,
+        fileSize,
+        mimeType,
+        previewUrl,
+        msgTime,
+        totalChunks,
+        nextChunkIndex: 0,
+        ackedChunks: new Set(),
+        inFlight: new Set(),
+        completed: false,
+        cancelled: false,
+        stallTimer: null
+    };
+    outgoingFileTransfers.set(msgId, state);
+
+    const resetStallTimer = () => {
+        if (state.stallTimer) clearTimeout(state.stallTimer);
+        state.stallTimer = setTimeout(() => {
+            if (state.completed || state.cancelled) return;
+            updateUploadProgress(msgId, Math.min(95, Math.round((state.ackedChunks.size / totalChunks) * 95)));
+            const textEl = document.querySelector(`.msg[data-msg-id="${msgId}"] .upload-progress-text`);
+            if (textEl) textEl.innerText = 'waiting...';
+        }, 45000);
+    };
+
+    resetStallTimer();
+
+    try {
+        conn.send({
+            type: 'file_start',
+            msgId,
+            fileType,
+            fileName,
+            fileSize,
+            mimeType,
+            totalChunks
+        });
+    } catch (e) {
+        cleanupOutgoingTransfer(msgId);
+        failUploadMessage(msgId, 'Send error');
+        return;
+    }
+
+    const pumpChunks = async () => {
+        while (!state.cancelled && !state.completed) {
+            const activeConn = getActiveConnForPeer(peerId);
+            if (!activeConn) {
+                cleanupOutgoingTransfer(msgId);
+                failUploadMessage(msgId, 'peer offline');
+                return;
+            }
+            if (state.inFlight.size >= FILE_ACK_WINDOW) {
+                await new Promise(r => setTimeout(r, 25));
+                continue;
+            }
+            if (state.nextChunkIndex >= totalChunks) break;
+
+            await waitForDataChannelDrain(activeConn);
+            if (state.cancelled || state.completed) return;
+
+            const chunkIndex = state.nextChunkIndex++;
+            const slice = file.slice(chunkIndex * FILE_CHUNK_SIZE, Math.min(fileSize, (chunkIndex + 1) * FILE_CHUNK_SIZE));
+            const arrayBuffer = await slice.arrayBuffer();
+
+            state.inFlight.add(chunkIndex);
+            resetStallTimer();
+
             try {
-                currentConn.send({ 
-                    type: fileType, 
-                    data: dataUrl, 
-                    msgId: msgId,
-                    fileName: fileName,
-                    fileSize: fileSize,
-                    mimeType: mimeType
+                activeConn.send({
+                    type: 'file_chunk',
+                    msgId,
+                    chunkIndex,
+                    totalChunks,
+                    data: arrayBuffer
                 });
             } catch (e) {
-                failUploadMessage(msgId, "Send error");
+                state.inFlight.delete(chunkIndex);
+                cleanupOutgoingTransfer(msgId);
+                failUploadMessage(msgId, 'Send error');
                 return;
             }
         }
-        
+    };
+
+    pumpChunks();
+}
+
+function cleanupOutgoingTransfer(msgId) {
+    const state = outgoingFileTransfers.get(msgId);
+    if (!state) return;
+    state.cancelled = true;
+    if (state.stallTimer) clearTimeout(state.stallTimer);
+    outgoingFileTransfers.delete(msgId);
+}
+
+async function handleIncomingFileStart(peerId, payload) {
+    const { msgId, fileType, fileName, fileSize, mimeType, totalChunks } = payload;
+    if (!msgId || !totalChunks) return;
+
+    const existing = incomingFileTransfers.get(msgId);
+    if (existing && existing.timer) clearTimeout(existing.timer);
+
+    incomingFileTransfers.set(msgId, {
+        msgId,
+        peerId,
+        fileType: fileType || 'file',
+        fileName: fileName || 'file',
+        fileSize: fileSize || 0,
+        mimeType: mimeType || 'application/octet-stream',
+        totalChunks,
+        chunks: new Array(totalChunks),
+        receivedCount: 0,
+        timer: setTimeout(() => incomingFileTransfers.delete(msgId), 120000)
+    });
+}
+
+async function handleIncomingFileChunk(peerId, connection, payload) {
+    const { msgId, chunkIndex, totalChunks, data } = payload;
+    let transfer = incomingFileTransfers.get(msgId);
+    if (!transfer) {
+        transfer = {
+            msgId,
+            peerId,
+            fileType: 'file',
+            fileName: 'file',
+            fileSize: 0,
+            mimeType: 'application/octet-stream',
+            totalChunks: totalChunks || 1,
+            chunks: new Array(totalChunks || 1),
+            receivedCount: 0,
+            timer: null
+        };
+        incomingFileTransfers.set(msgId, transfer);
+    }
+
+    if (transfer.chunks[chunkIndex] === undefined) {
+        transfer.chunks[chunkIndex] = data;
+        transfer.receivedCount++;
+    }
+
+    const isLastChunk = transfer.receivedCount >= transfer.totalChunks;
+
+    if (!isLastChunk) {
+        if (connection && connection.open) {
+            try { connection.send({ type: 'file_chunk_ack', msgId, chunkIndex }); } catch (e) {}
+        }
+        return;
+    }
+
+    if (transfer.timer) clearTimeout(transfer.timer);
+    incomingFileTransfers.delete(msgId);
+
+    const blob = new Blob(transfer.chunks, { type: transfer.mimeType });
+    const blobUrl = trackObjectUrl(URL.createObjectURL(blob));
+    const msgTime = Date.now();
+
+    const chatData = activeChats.get(peerId);
+    if (chatData) {
+        const exists = Array.isArray(chatData.history) && chatData.history.some(m => m.msgId === msgId);
+        if (!exists) {
+            await updateChatActivityAndSave(peerId, {
+                lastMessage: formatLastMessageLabel(transfer.fileType, '', transfer.fileName),
+                historyItem: {
+                    data: null,
+                    blob,
+                    side: 'other',
+                    type: transfer.fileType,
+                    time: msgTime,
+                    msgId,
+                    fileName: transfer.fileName,
+                    fileSize: transfer.fileSize,
+                    mimeType: transfer.mimeType
+                },
+                unreadDelta: currentChatPeer !== peerId ? 1 : 0
+            });
+
+            playMsgSound();
+
+            if (currentChatPeer === peerId) {
+                hideTypingIndicator();
+                addMsgToChat(blobUrl, 'other', transfer.fileType, msgTime, msgId, transfer.fileName, transfer.fileSize, transfer.mimeType);
+            }
+            showNotification(chatData.displayName || chatData.nick, buildNotificationBody({
+                type: transfer.fileType,
+                fileName: transfer.fileName
+            }), chatData.avatar);
+            updateTabTitle();
+        }
+    }
+
+    if (connection && connection.open) {
+        try { connection.send({ type: 'file_ack', msgId }); } catch (e) {}
+    }
+}
+
+async function handleIncomingFileChunkAck(payload) {
+    const { msgId, chunkIndex } = payload;
+    const state = outgoingFileTransfers.get(msgId);
+    if (!state || state.cancelled || state.completed) return;
+
+    state.inFlight.delete(chunkIndex);
+    state.ackedChunks.add(chunkIndex);
+    if (state.stallTimer) clearTimeout(state.stallTimer);
+
+    const percent = Math.min(95, Math.max(1, Math.round((state.ackedChunks.size / state.totalChunks) * 95)));
+    updateUploadProgress(msgId, percent);
+}
+
+async function handleIncomingFileAck(payload) {
+    const { msgId } = payload;
+    const state = outgoingFileTransfers.get(msgId);
+    if (!state || state.cancelled || state.completed) return;
+
+    state.completed = true;
+    if (state.stallTimer) clearTimeout(state.stallTimer);
+    outgoingFileTransfers.delete(msgId);
+
+    updateUploadProgress(msgId, 100);
+    const displayUrl = state.previewUrl || trackObjectUrl(URL.createObjectURL(state.file));
+
+    const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
+    if (msgDiv) {
         msgDiv.classList.remove('uploading');
         msgDiv.classList.add('upload-done');
-        
         const progressBlock = msgDiv.querySelector('.upload-progress');
         if (progressBlock) progressBlock.remove();
-        
+
         const timeEl = msgDiv.querySelector('.msg-time');
-        
         let element;
-        if (fileType === 'image') {
-            element = document.createElement('img');
-            element.src = dataUrl;
-        } else if (fileType === 'audio') {
-            element = document.createElement('audio');
-            element.controls = true;
-            element.src = dataUrl;
-        } else if (fileType === 'video') {
-            element = document.createElement('video');
-            element.controls = true;
-            element.src = dataUrl;
-        } else {
-            element = createFileAttachmentElement(dataUrl, fileName, fileSize);
-        }
-        
-        msgDiv.insertBefore(element, timeEl);
-        
-        const chat = activeChats.get(currentChatPeer);
-        if (chat) {
-            const lastMsgLabel = 
-                fileType === 'image' ? '✿ Photo' :
-                fileType === 'audio' ? '♪ Voice' :
-                fileType === 'video' ? '▶︎ Video' :
-                `⛘ ${fileName || 'File'}`;
-            
-            chat.lastMessage = lastMsgLabel;
-            if (!chat.history) chat.history = [];
-            chat.history.push({
-                data: dataUrl,
-                side: 'my',
-                type: fileType,
-                time: Date.now(),
-                msgId: msgId,
-                fileName: fileName,
-                fileSize: fileSize,
-                mimeType: mimeType
-            });
-            if (chat.history.length > 50) chat.history.shift();
-            saveAllChats();
-            updateChatsListUI();
-        }
-        
-        setTimeout(() => checkScrollPosition(), 50);
+        if (state.fileType === 'image') { element = document.createElement('img'); element.src = displayUrl; }
+        else if (state.fileType === 'audio') { element = document.createElement('audio'); element.controls = true; element.src = displayUrl; }
+        else if (state.fileType === 'video') { element = document.createElement('video'); element.controls = true; element.src = displayUrl; }
+        else element = createFileAttachmentElement(displayUrl, state.fileName, state.fileSize);
+        if (timeEl) msgDiv.insertBefore(element, timeEl);
+        else msgDiv.appendChild(element);
     }
-    
-    function failUploadMessage(msgId, reason) {
-        const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
-        if (!msgDiv) return;
-        msgDiv.classList.remove('uploading');
-        msgDiv.classList.add('upload-error');
-        const text = msgDiv.querySelector('.upload-progress-text');
-        if (text) text.innerText = "Failed: " + (reason || "unknown");
-        setTimeout(() => {
-            if (msgDiv.parentNode) msgDiv.remove();
-        }, 2500);
-    }
-    
-    async function toggleRecord() {
-        const btn = document.getElementById('recordBtn');
-        const micImg = document.getElementById('mic-icon');
-        if (mediaRecorder && mediaRecorder.state === 'recording') {
-            mediaRecorder.stop();
-            if (activeStream) { activeStream.getTracks().forEach(track => track.stop()); activeStream = null; }
-            btn.classList.remove('btn-red');
-            if (micImg) micImg.src = "image/mic.png";
-            return;
+
+    await updateChatActivityAndSave(state.peerId, {
+        lastMessage: formatLastMessageLabel(state.fileType, '', state.fileName),
+        historyItem: {
+            data: null,
+            blob: state.file,
+            side: 'my',
+            type: state.fileType,
+            time: state.msgTime,
+            msgId,
+            fileName: state.fileName,
+            fileSize: state.fileSize,
+            mimeType: state.mimeType
         }
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            activeStream = stream;
-            mediaRecorder = new MediaRecorder(stream);
-            audioChunks = [];
-            mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
-            mediaRecorder.onstop = () => {
-                const blob = new Blob(audioChunks, { type: 'audio/webm' });
-                const reader = new FileReader();
-                reader.onload = (ev) => { 
-                    const msgId = `msg_${Date.now()}_${Math.random()}`;
-                    if (currentConn && currentConn.open) {
-                        currentConn.send({ type: 'audio', data: ev.target.result, msgId: msgId });
-                    }
-                    addMsgToChat(ev.target.result, 'my', 'audio', null, msgId);
-                    const chat = activeChats.get(currentChatPeer);
-                    if (chat) {
-                        chat.lastMessage = '♪ Voice';
-                        if (!chat.history) chat.history = [];
-                        chat.history.push({ data: ev.target.result, side: 'my', type: 'audio', time: Date.now(), msgId: msgId });
-                        if (chat.history.length > 50) chat.history.shift();
-                        saveAllChats();
-                        updateChatsListUI();
-                    }
-                };
-                reader.readAsDataURL(blob);
+    });
+    setTimeout(() => checkScrollPosition(), 50);
+}
+
+function createUploadingMessage(msgId) {
+    const container = chatMessagesDiv;
+    if (!container) return;
+    const now = new Date();
+    const currentDateLabel = now.toLocaleDateString('en-US', { day: 'numeric', month: 'long' });
+    if (currentDateLabel !== lastDateLabel) {
+        const dateDiv = document.createElement('div');
+        dateDiv.className = 'date-divider';
+        dateDiv.innerText = currentDateLabel;
+        container.appendChild(dateDiv);
+        lastDateLabel = currentDateLabel;
+    }
+    const msgDiv = document.createElement('div');
+    msgDiv.className = 'msg my uploading';
+    msgDiv.setAttribute('data-msg-id', msgId);
+    msgDiv.innerHTML = `
+        <div class="upload-progress">
+            <div class="upload-progress-bar-wrapper"><div class="upload-progress-bar" style="width: 0%;"></div></div>
+            <div class="upload-progress-text">0%</div>
+        </div>
+        <div class="msg-time">${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')}</div>
+    `;
+    container.appendChild(msgDiv);
+    container.scrollTop = container.scrollHeight;
+}
+
+function updateUploadProgress(msgId, percent) {
+    const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
+    if (!msgDiv) return;
+    const bar = msgDiv.querySelector('.upload-progress-bar');
+    const text = msgDiv.querySelector('.upload-progress-text');
+    if (bar) bar.style.width = percent + '%';
+    if (text) text.innerText = percent + '%';
+}
+
+function failUploadMessage(msgId, reason) {
+    const msgDiv = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
+    if (!msgDiv) return;
+    msgDiv.classList.remove('uploading');
+    msgDiv.classList.add('upload-error');
+    const text = msgDiv.querySelector('.upload-progress-text');
+    if (text) text.innerText = 'Failed: ' + (reason || 'unknown');
+    setTimeout(() => { if (msgDiv.parentNode) msgDiv.remove(); }, 2500);
+}
+
+async function toggleRecord() {
+    const btn = document.getElementById('recordBtn');
+    const micImg = document.getElementById('mic-icon');
+    if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        if (activeStream) { activeStream.getTracks().forEach(t => t.stop()); activeStream = null; }
+        btn.classList.remove('btn-red');
+        if (micImg) micImg.src = 'image/mic.png';
+        return;
+    }
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        activeStream = stream;
+        mediaRecorder = new MediaRecorder(stream);
+        audioChunks = [];
+        mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+        mediaRecorder.onstop = () => {
+            const blob = new Blob(audioChunks, { type: 'audio/webm' });
+            const reader = new FileReader();
+            reader.onload = async (ev) => {
+                const peerId = currentChatPeer;
+                if (!peerId) return;
+                const msgId = `msg_${Date.now()}_${Math.random()}`;
+                const msgTime = Date.now();
+                if (currentConn && currentConn.open) {
+                    currentConn.send({ type: 'audio', data: ev.target.result, msgId });
+                }
+                addMsgToChat(ev.target.result, 'my', 'audio', msgTime, msgId);
+                await updateChatActivityAndSave(peerId, {
+                    lastMessage: formatLastMessageLabel('audio', ''),
+                    historyItem: { data: ev.target.result, blob, side: 'my', type: 'audio', time: msgTime, msgId }
+                });
             };
-            mediaRecorder.start();
-            btn.classList.add('btn-red');
-            if (micImg) micImg.src = "image/stop.png";
-        } catch(err) { showAlert("Mic access denied"); }
-    }
-
-    // ====== ТАЙМЕР ЗВОНКА ======
-    function startCallTimer() {
-        stopCallTimer();
-        callStartTime = Date.now();
-        callTimerInterval = setInterval(() => {
-            const elapsed = Math.floor((Date.now() - callStartTime) / 1000);
-            const minutes = Math.floor(elapsed / 60).toString().padStart(2, '0');
-            const seconds = (elapsed % 60).toString().padStart(2, '0');
-            const statusEl = document.getElementById('callStatusText');
-            if (statusEl) statusEl.innerText = `${minutes}:${seconds}`;
-        }, 1000);
-    }
-
-    function stopCallTimer() {
-        if (callTimerInterval) {
-            clearInterval(callTimerInterval);
-            callTimerInterval = null;
-        }
-        callStartTime = null;
-    }
-
-    // ====== АУДІОДЗВІНОК ======
-    async function startAudioCall() {
-        if (!currentChatPeer) return;
-        const chat = activeChats.get(currentChatPeer);
-        if (!chat) return;
-
-        try {
-            localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            isVideoCall = false;
-            setupCallUI(chat, "Calling...");
-            playDialingSound();
-            
-            const call = peer.call(currentChatPeer, localMediaStream, { metadata: { video: false } });
-            handleCallEvents(call, false);
-        } catch (err) {
-            console.error("Call error:", err);
-            showAlert("Could not access microphone for call");
-        }
-    }
-
-    // ====== ВІДЕОДЗВІНОК ======
-    async function startVideoCall() {
-        if (!currentChatPeer) return;
-        const chat = activeChats.get(currentChatPeer);
-        if (!chat) return;
-
-        try {
-            currentFacingMode = 'user';
-            localMediaStream = await navigator.mediaDevices.getUserMedia({ 
-                audio: true, 
-                video: { width: 640, height: 480, facingMode: currentFacingMode } 
-            });
-            isVideoCall = true;
-            setupCallUI(chat, "Calling...");
-            playDialingSound();
-            
-            const call = peer.call(currentChatPeer, localMediaStream, { metadata: { video: true } });
-            handleCallEvents(call, true);
-        } catch (err) {
-            console.error("Video call error:", err);
-            showAlert("Could not access microphone/camera for video call");
-        }
-    }
-
-    // ====== ВХІДНИЙ ДЗВІНОК ======
-    function handleIncomingCall(incomingCall) {
-        const callerId = incomingCall.peer;
-        if (!activeChats.has(callerId)) {
-            activeChats.set(callerId, {
-                conn: null,
-                nick: callerId,
-                avatar: 'image/ava1.png',
-                status: 'online',
-                displayName: callerId,
-                unreadCount: 0,
-                lastMessage: '---',
-                history: []
-            });
-            saveAllChats();
-            updateChatsListUI();
-        }
-
-        const chat = activeChats.get(callerId);
-        const isVideoIncoming = incomingCall.metadata && incomingCall.metadata.video === true;
-        
-        document.getElementById('incomingCallPeerAvatar').src = chat.avatar || 'image/ava1.png';
-        document.getElementById('incomingCallPeerName').innerText = chat.displayName || chat.nick;
-        document.getElementById('incomingCallStatusText').innerText = isVideoIncoming ? "Incoming video call..." : "Incoming call...";
-        
-        const incomingOverlay = document.getElementById('incomingCallModalOverlay');
-        incomingOverlay.classList.add('active');
-        
-        playRingingSound();
-
-        showNotification(
-            `● ${chat.displayName || chat.nick}`,
-            isVideoIncoming ? 'Incoming video call' : 'Incoming call',
-            chat.avatar
-        );
-
-        const rejectBtn = document.getElementById('rejectCallBtn');
-        const acceptBtn = document.getElementById('acceptCallBtn');
-
-        rejectBtn.onclick = () => {
-            stopRingingSound();
-            incomingOverlay.classList.remove('active');
-            if (chat.conn && chat.conn.open) {
-                chat.conn.send({ type: 'call_rejected' });
-            }
-            incomingCall.close();
+            reader.readAsDataURL(blob);
         };
+        mediaRecorder.start();
+        btn.classList.add('btn-red');
+        if (micImg) micImg.src = 'image/stop.png';
+    } catch (err) { showAlert('Mic access denied'); }
+}
 
-        acceptBtn.onclick = async () => {
-            stopRingingSound();
-            incomingOverlay.classList.remove('active');
-            try {
-                if (isVideoIncoming) {
-                    currentFacingMode = 'user';
-                    localMediaStream = await navigator.mediaDevices.getUserMedia({ 
-                        audio: true, 
-                        video: { width: 640, height: 480, facingMode: currentFacingMode } 
-                    });
-                    isVideoCall = true;
-                } else {
-                    localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-                    isVideoCall = false;
-                }
-                setupCallUI(chat, "Connecting...");
-                incomingCall.answer(localMediaStream);
-                handleCallEvents(incomingCall, isVideoCall);
-            } catch (e) {
-                showAlert("Microphone/camera access required for calls");
-                incomingCall.close();
-            }
-        };
-    }
+function startCallTimer() {
+    stopCallTimer();
+    callStartTime = Date.now();
+    callTimerInterval = setInterval(() => {
+        const elapsed = Math.floor((Date.now() - callStartTime) / 1000);
+        const m = Math.floor(elapsed / 60).toString().padStart(2, '0');
+        const s = (elapsed % 60).toString().padStart(2, '0');
+        const el = document.getElementById('callStatusText');
+        if (el) el.innerText = `${m}:${s}`;
+    }, 1000);
+}
 
-    // ====== ОБРОБКА ПОДІЙ ДЗВІНКА ======
-    function handleCallEvents(call, isVideo) {
-        currentCall = call;
-        isMicMuted = false;
-        isVideoCall = isVideo;
-        stopCallTimer();
+function stopCallTimer() {
+    if (callTimerInterval) { clearInterval(callTimerInterval); callTimerInterval = null; }
+    callStartTime = null;
+}
 
-        document.getElementById('muteMicBtn').classList.remove('active-state');
-        document.getElementById('muteMicImg').src = "image/mic.png";
-        document.getElementById('callAvatarContainer').style.display = 'flex';
-        document.getElementById('videoContainer').classList.remove('active');
-        document.getElementById('activeCallContent').classList.remove('expanded');
-        document.getElementById('localVideo').srcObject = null;
-        document.getElementById('remoteVideo').srcObject = null;
-        document.getElementById('switchCameraBtn').style.display = 'none';
+async function startAudioCall() {
+    if (!currentChatPeer) return;
+    const chat = activeChats.get(currentChatPeer);
+    if (!chat) return;
+    try {
+        localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        isVideoCall = false;
+        setupCallUI(chat, 'Calling...');
+        playDialingSound();
+        handleCallEvents(peer.call(currentChatPeer, localMediaStream, { metadata: { video: false } }), false);
+    } catch (err) { showAlert('Could not access microphone for call'); }
+}
 
-        call.on('stream', (remoteStream) => {
-            stopDialingSound();
-            stopRingingSound();
-            
-            startCallTimer();
-            
-            const remoteAudio = document.getElementById('remoteAudio');
-            remoteAudio.srcObject = remoteStream;
-            remoteAudio.play().catch(e => console.log(e));
+async function startVideoCall() {
+    if (!currentChatPeer) return;
+    const chat = activeChats.get(currentChatPeer);
+    if (!chat) return;
+    try {
+        currentFacingMode = 'user';
+        localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 480, facingMode: currentFacingMode } });
+        isVideoCall = true;
+        setupCallUI(chat, 'Calling...');
+        playDialingSound();
+        handleCallEvents(peer.call(currentChatPeer, localMediaStream, { metadata: { video: true } }), true);
+    } catch (err) { showAlert('Could not access microphone/camera for video call'); }
+}
 
-            if (isVideoCall) {
-                const remoteVideo = document.getElementById('remoteVideo');
-                const localVideo = document.getElementById('localVideo');
-                remoteVideo.srcObject = remoteStream;
-                remoteVideo.play().catch(e => console.log(e));
-                localVideo.srcObject = localMediaStream;
-                localVideo.play().catch(e => console.log(e));
-
-                if (currentFacingMode === 'user') {
-                    localVideo.style.transform = 'scaleX(-1)';
-                    localVideo.style.webkitTransform = 'scaleX(-1)';
-                } else {
-                    localVideo.style.transform = 'scaleX(1)';
-                    localVideo.style.webkitTransform = 'scaleX(1)';
-                }
-
-                document.getElementById('videoContainer').classList.add('active');
-                document.getElementById('callAvatarContainer').style.display = 'none';
-                document.getElementById('activeCallContent').classList.add('expanded');
-
-                document.getElementById('switchCameraBtn').style.display = 'flex';
-            }
+async function handleIncomingCall(incomingCall) {
+    const callerId = incomingCall.peer;
+    if (!activeChats.has(callerId)) {
+        activeChats.set(callerId, {
+            conn: null, nick: callerId, avatar: 'image/ava1.png', status: 'online',
+            displayName: callerId, unreadCount: 0, lastMessage: '---', lastActivity: Date.now(), history: []
         });
-
-        call.on('close', () => {
-            closeCallModal();
-        });
-
-        call.on('error', (err) => {
-            console.error(err);
-            closeCallModal();
-        });
+        await saveAllChats();
+        updateChatsListUI();
     }
+    const chat = activeChats.get(callerId);
+    const isVideoIncoming = incomingCall.metadata && incomingCall.metadata.video === true;
 
-    function setupCallUI(chat, statusText) {
-        document.getElementById('callPeerAvatar').src = chat.avatar || 'image/ava1.png';
-        document.getElementById('callPeerName').innerText = chat.displayName || chat.nick;
-        document.getElementById('callStatusText').innerText = statusText;
-        document.getElementById('callModalOverlay').classList.add('active');
-    }
+    document.getElementById('incomingCallPeerAvatar').src = chat.avatar || 'image/ava1.png';
+    document.getElementById('incomingCallPeerName').innerText = chat.displayName || chat.nick;
+    document.getElementById('incomingCallStatusText').innerText = isVideoIncoming ? 'Incoming video call...' : 'Incoming call...';
 
-    function toggleCallMute() {
-        if (!localMediaStream) return;
-        isMicMuted = !isMicMuted;
-        localMediaStream.getAudioTracks().forEach(track => {
-            track.enabled = !isMicMuted;
-        });
-        const muteBtn = document.getElementById('muteMicBtn');
-        const muteImg = document.getElementById('muteMicImg');
-        if (isMicMuted) {
-            muteBtn.classList.add('active-state');
-            muteImg.src = "image/micoff.png";
-        } else {
-            muteBtn.classList.remove('active-state');
-            muteImg.src = "image/mic.png";
-        }
-    }
+    const incomingOverlay = document.getElementById('incomingCallModalOverlay');
+    incomingOverlay.classList.add('active');
+    playRingingSound();
+    showNotification(`● ${chat.displayName || chat.nick}`, isVideoIncoming ? 'Incoming video call' : 'Incoming call', chat.avatar);
 
-    async function switchCamera() {
-        if (!localMediaStream || !isVideoCall) return;
-        currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
+    document.getElementById('rejectCallBtn').onclick = () => {
+        stopRingingSound();
+        incomingOverlay.classList.remove('active');
+        if (chat.conn && chat.conn.open) chat.conn.send({ type: 'call_rejected' });
+        incomingCall.close();
+    };
+
+    document.getElementById('acceptCallBtn').onclick = async () => {
+        stopRingingSound();
+        incomingOverlay.classList.remove('active');
         try {
-            const oldVideoTrack = localMediaStream.getVideoTracks()[0];
-            if (oldVideoTrack) {
-                oldVideoTrack.stop();
-                localMediaStream.removeTrack(oldVideoTrack);
-            }
-
-            const newStream = await navigator.mediaDevices.getUserMedia({
-                audio: false,
-                video: { width: 640, height: 480, facingMode: currentFacingMode }
-            });
-            const newVideoTrack = newStream.getVideoTracks()[0];
-            localMediaStream.addTrack(newVideoTrack);
-
-            const settings = newVideoTrack.getSettings();
-            const actualFacing = settings.facingMode || currentFacingMode;
-            currentFacingMode = actualFacing;
-
-            const localVideo = document.getElementById('localVideo');
-            localVideo.srcObject = null;
-            localVideo.srcObject = localMediaStream;
-            localVideo.play().catch(e => console.log(e));
-
-            if (actualFacing === 'user') {
-                localVideo.style.transform = 'scaleX(-1)';
-                localVideo.style.webkitTransform = 'scaleX(-1)';
+            if (isVideoIncoming) {
+                currentFacingMode = 'user';
+                localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 480, facingMode: currentFacingMode } });
+                isVideoCall = true;
             } else {
-                localVideo.style.transform = 'scaleX(1)';
-                localVideo.style.webkitTransform = 'scaleX(1)';
+                localMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                isVideoCall = false;
             }
-
-            if (currentCall && currentCall.peerConnection) {
-                const sender = currentCall.peerConnection
-                    .getSenders()
-                    .find(s => s.track && s.track.kind === 'video');
-                if (sender) await sender.replaceTrack(newVideoTrack);
-            }
-        } catch (err) {
-            console.error('Switch camera error:', err);
+            setupCallUI(chat, 'Connecting...');
+            incomingCall.answer(localMediaStream);
+            handleCallEvents(incomingCall, isVideoCall);
+        } catch (e) {
+            showAlert('Microphone/camera access required for calls');
+            incomingCall.close();
         }
-    }
+    };
+}
 
-    function endAudioCall() {
-        if (currentCall) {
-            currentCall.close();
-            currentCall = null;
-        }
-        closeCallModal();
-    }
+function handleCallEvents(call, isVideo) {
+    currentCall = call;
+    isMicMuted = false;
+    isVideoCall = isVideo;
+    stopCallTimer();
 
-    function closeCallModal() {
-        stopCallTimer();
+    document.getElementById('muteMicBtn').classList.remove('active-state');
+    document.getElementById('muteMicImg').src = 'image/mic.png';
+    document.getElementById('callAvatarContainer').style.display = 'flex';
+    document.getElementById('videoContainer').classList.remove('active');
+    document.getElementById('activeCallContent').classList.remove('expanded');
+    document.getElementById('localVideo').srcObject = null;
+    document.getElementById('remoteVideo').srcObject = null;
+    document.getElementById('switchCameraBtn').style.display = 'none';
+
+    call.on('stream', (remoteStream) => {
         stopDialingSound();
         stopRingingSound();
+        startCallTimer();
 
-        if (localMediaStream) {
-            localMediaStream.getTracks().forEach(track => track.stop());
-            localMediaStream = null;
+        const remoteAudio = document.getElementById('remoteAudio');
+        remoteAudio.srcObject = remoteStream;
+        remoteAudio.play().catch(() => {});
+
+        if (isVideoCall) {
+            const remoteVideo = document.getElementById('remoteVideo');
+            const localVideo = document.getElementById('localVideo');
+            remoteVideo.srcObject = remoteStream;
+            remoteVideo.play().catch(() => {});
+            localVideo.srcObject = localMediaStream;
+            localVideo.play().catch(() => {});
+            localVideo.style.transform = currentFacingMode === 'user' ? 'scaleX(-1)' : 'scaleX(1)';
+            document.getElementById('videoContainer').classList.add('active');
+            document.getElementById('callAvatarContainer').style.display = 'none';
+            document.getElementById('activeCallContent').classList.add('expanded');
+            document.getElementById('switchCameraBtn').style.display = 'flex';
         }
+    });
 
+    call.on('close', closeCallModal);
+    call.on('error', closeCallModal);
+}
+
+function setupCallUI(chat, statusText) {
+    document.getElementById('callPeerAvatar').src = chat.avatar || 'image/ava1.png';
+    document.getElementById('callPeerName').innerText = chat.displayName || chat.nick;
+    document.getElementById('callStatusText').innerText = statusText;
+    document.getElementById('callModalOverlay').classList.add('active');
+}
+
+function toggleCallMute() {
+    if (!localMediaStream) return;
+    isMicMuted = !isMicMuted;
+    localMediaStream.getAudioTracks().forEach(t => { t.enabled = !isMicMuted; });
+    const muteBtn = document.getElementById('muteMicBtn');
+    const muteImg = document.getElementById('muteMicImg');
+    muteBtn.classList.toggle('active-state', isMicMuted);
+    muteImg.src = isMicMuted ? 'image/micoff.png' : 'image/mic.png';
+}
+
+async function switchCamera() {
+    if (!localMediaStream || !isVideoCall) return;
+    currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
+    try {
+        const oldTrack = localMediaStream.getVideoTracks()[0];
+        if (oldTrack) { oldTrack.stop(); localMediaStream.removeTrack(oldTrack); }
+        const newStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: 640, height: 480, facingMode: currentFacingMode } });
+        const newTrack = newStream.getVideoTracks()[0];
+        localMediaStream.addTrack(newTrack);
+        currentFacingMode = newTrack.getSettings().facingMode || currentFacingMode;
         const localVideo = document.getElementById('localVideo');
-        if (localVideo) localVideo.srcObject = null;
-        const remoteVideo = document.getElementById('remoteVideo');
-        if (remoteVideo) remoteVideo.srcObject = null;
-
-        const videoContainer = document.getElementById('videoContainer');
-        if (videoContainer) videoContainer.classList.remove('active');
-        const avatarContainer = document.getElementById('callAvatarContainer');
-        if (avatarContainer) avatarContainer.style.display = 'flex';
-        const activeCallContent = document.getElementById('activeCallContent');
-        if (activeCallContent) activeCallContent.classList.remove('expanded');
-
-        isMicMuted = false;
-        isVideoCall = false;
-        currentFacingMode = 'user';
-
-        const muteMicImg = document.getElementById('muteMicImg');
-        if (muteMicImg) muteMicImg.src = "image/mic.png";
-        const muteMicBtn = document.getElementById('muteMicBtn');
-        if (muteMicBtn) muteMicBtn.classList.remove('active-state');
-
-        const switchCameraBtn = document.getElementById('switchCameraBtn');
-        if (switchCameraBtn) switchCameraBtn.style.display = 'none';
-
-        const lv = document.getElementById('localVideo');
-        if (lv) {
-            lv.style.transform = '';
-            lv.style.webkitTransform = '';
+        localVideo.srcObject = null;
+        localVideo.srcObject = localMediaStream;
+        localVideo.play().catch(() => {});
+        localVideo.style.transform = currentFacingMode === 'user' ? 'scaleX(-1)' : 'scaleX(1)';
+        if (currentCall && currentCall.peerConnection) {
+            const sender = currentCall.peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
+            if (sender) await sender.replaceTrack(newTrack);
         }
+    } catch (err) { console.error('Switch camera error:', err); }
+}
 
-        document.getElementById('callModalOverlay').classList.remove('active');
-        document.getElementById('incomingCallModalOverlay').classList.remove('active');
+function endAudioCall() {
+    if (currentCall) { currentCall.close(); currentCall = null; }
+    closeCallModal();
+}
+
+function closeCallModal() {
+    stopCallTimer();
+    stopDialingSound();
+    stopRingingSound();
+    if (localMediaStream) { localMediaStream.getTracks().forEach(t => t.stop()); localMediaStream = null; }
+    document.getElementById('localVideo').srcObject = null;
+    document.getElementById('remoteVideo').srcObject = null;
+    document.getElementById('videoContainer').classList.remove('active');
+    document.getElementById('callAvatarContainer').style.display = 'flex';
+    document.getElementById('activeCallContent').classList.remove('expanded');
+    document.getElementById('muteMicImg').src = 'image/mic.png';
+    document.getElementById('muteMicBtn').classList.remove('active-state');
+    document.getElementById('switchCameraBtn').style.display = 'none';
+    document.getElementById('callModalOverlay').classList.remove('active');
+    document.getElementById('incomingCallModalOverlay').classList.remove('active');
+}
+
+function animateModalClose(modalElement, callback) {
+    const modalContent = modalElement.querySelector('.modal');
+    if (modalContent) {
+        modalContent.classList.remove('modal-exit');
+        void modalContent.offsetWidth;
+        modalContent.classList.add('modal-exit');
+        setTimeout(() => { modalElement.style.display = 'none'; modalContent.classList.remove('modal-exit'); if (callback) callback(); }, 150);
+    } else {
+        modalElement.style.display = 'none';
+        if (callback) callback();
     }
+}
 
-    // ====== МОДАЛКИ ======
-    function animateModalClose(modalElement, callback) {
-        const modalContent = modalElement.querySelector('.modal');
-        if (modalContent) {
-            modalContent.classList.remove('modal-exit');
-            void modalContent.offsetWidth;
-            modalContent.classList.add('modal-exit');
-            setTimeout(() => {
-                modalElement.style.display = 'none';
-                modalContent.classList.remove('modal-exit');
-                if (callback) callback();
-            }, 150);
+function showModalWithAnimation(modalElement) {
+    modalElement.style.display = 'flex';
+    const modalContent = modalElement.querySelector('.modal');
+    if (modalContent) {
+        modalContent.classList.remove('modal-exit');
+        modalContent.style.animation = 'none';
+        void modalContent.offsetWidth;
+        modalContent.style.animation = 'modalPopIn 0.2s cubic-bezier(0.2, 0.9, 0.4, 1.1)';
+    }
+}
+
+function showValidationError(returnToModal) {
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-text').innerText = 'Nickname must be 3-20 characters (letters, numbers, _)';
+    document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="errorOkBtn" style="width:100%">OK</button>`;
+    showModalWithAnimation(overlay);
+    document.getElementById('errorOkBtn').onclick = () => {
+        animateModalClose(overlay, () => {
+            if (returnToModal === 'registration') { showModalWithAnimation(document.getElementById('registrationModal')); document.getElementById('regNickInput').value = ''; }
+            else if (returnToModal === 'profile') showModalWithAnimation(document.getElementById('profileModal'));
+        });
+    };
+}
+
+function showNicknameTakenError(returnToModal) {
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-text').innerHTML = `<b style="color:white; display:block; margin-bottom:10px;">Nickname already taken! Choose another one.</b>`;
+    document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="errorOkBtn" style="width:100%">OK</button>`;
+    showModalWithAnimation(overlay);
+    document.getElementById('errorOkBtn').onclick = () => {
+        animateModalClose(overlay, () => {
+            if (returnToModal === 'registration') { showModalWithAnimation(document.getElementById('registrationModal')); document.getElementById('regNickInput').value = ''; }
+            else if (returnToModal === 'profile') showModalWithAnimation(document.getElementById('profileModal'));
+        });
+    };
+}
+
+function showRegistrationModal() {
+    document.getElementById('regNickInput').value = '';
+    showModalWithAnimation(document.getElementById('registrationModal'));
+    setTimeout(() => document.getElementById('regNickInput').focus(), 100);
+}
+
+function showRules(fromRegistration = false) {
+    const overlay = document.getElementById('modal-overlay');
+    document.getElementById('modal-text').innerHTML = `<b style="color:white; display:block; margin-bottom:10px;">Legal Disclaimer</b>
+    This application uses P2P (Peer-to-Peer) technology. All data is transferred directly between devices.<br><br>
+    The developer does NOT store, monitor, or have access to your conversations. Therefore, the developer is NOT responsible for user behavior or content shared.<br><br>
+    This tool was created for good purposes and privacy. Please use it responsibly.`;
+    document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="rulesOkBtn" style="width:100%">I UNDERSTAND</button>`;
+    showModalWithAnimation(overlay);
+    document.getElementById('rulesOkBtn').onclick = () => {
+        animateModalClose(overlay, () => { if (fromRegistration) showModalWithAnimation(document.getElementById('registrationModal')); });
+    };
+}
+
+function showRulesFromHome() { showRules(false); }
+
+let tempAvatar = myAvatar;
+
+function openProfileModal() {
+    tempAvatar = myAvatar;
+    document.getElementById('modalNickInput').value = myNick;
+    document.getElementById('modalAvatarImg').src = myAvatar;
+    document.getElementById('modalStatusSelect').value = myStatus;
+    tempMuted = isSoundMuted;
+    updateMuteButtonVisual();
+    showModalWithAnimation(document.getElementById('profileModal'));
+}
+
+function openAvatarUploadFromProfile() { document.getElementById('customAvatarInput').click(); }
+
+window.handleCustomAvatarUpload = function(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => { tempAvatar = ev.target.result; document.getElementById('modalAvatarImg').src = tempAvatar; };
+    reader.readAsDataURL(file);
+};
+
+function openPeerProfile() {
+    const peerId = currentChatPeer;
+    if (!peerId) return;
+    const chat = activeChats.get(peerId);
+    if (!chat) return;
+
+    document.getElementById('peerModalAvatar').src = chat.avatar || 'image/ava1.png';
+    document.getElementById('editPeerDisplayName').value = chat.displayName || chat.nick;
+    document.getElementById('realNickDisplay').innerHTML = 'ID: ' + escapeHtml(chat.nick);
+    showModalWithAnimation(document.getElementById('peerProfileModal'));
+
+    const cancelBtn = document.getElementById('cancelPeerEdit');
+    const saveBtn = document.getElementById('savePeerDisplayNameBtn');
+    const newCancelBtn = cancelBtn.cloneNode(true);
+    const newSaveBtn = saveBtn.cloneNode(true);
+    cancelBtn.parentNode.replaceChild(newCancelBtn, cancelBtn);
+    saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
+
+    newCancelBtn.onclick = () => animateModalClose(document.getElementById('peerProfileModal'));
+    newSaveBtn.onclick = async () => {
+        const newDisplayName = document.getElementById('editPeerDisplayName').value.trim();
+        if (!newDisplayName) {
+            chat.displayName = chat.nick;
+            localStorage.removeItem(`display_name_${peerId}`);
         } else {
-            modalElement.style.display = 'none';
-            if (callback) callback();
+            chat.displayName = newDisplayName;
+            localStorage.setItem(`display_name_${peerId}`, newDisplayName);
         }
-    }
-    
-    function showModalWithAnimation(modalElement) {
-        modalElement.style.display = 'flex';
-        const modalContent = modalElement.querySelector('.modal');
-        if (modalContent) {
-            modalContent.classList.remove('modal-exit');
-            void modalContent.offsetWidth;
-            modalContent.style.animation = 'none';
-            void modalContent.offsetWidth;
-            modalContent.style.animation = 'modalPopIn 0.2s cubic-bezier(0.2, 0.9, 0.4, 1.1)';
-        }
-    }
-    
-    function showValidationError(returnToModal) {
-        const overlay = document.getElementById('modal-overlay');
-        document.getElementById('modal-text').innerHTML = `Nickname must be 3-20 characters (letters, numbers, _)`;
-        document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="errorOkBtn" style="width:100%">OK</button>`;
-        showModalWithAnimation(overlay);
-        document.getElementById('errorOkBtn').onclick = () => {
-            animateModalClose(overlay, () => {
-                if (returnToModal === 'registration') {
-                    showModalWithAnimation(document.getElementById('registrationModal'));
-                    document.getElementById('regNickInput').value = '';
-                    document.getElementById('regNickInput').focus();
-                } else if (returnToModal === 'profile') {
-                    showModalWithAnimation(document.getElementById('profileModal'));
-                }
-            });
-        };
-    }
-    
-    function showNicknameTakenError(returnToModal) {
-        const overlay = document.getElementById('modal-overlay');
-        document.getElementById('modal-text').innerHTML = `<b style="color:white; display:block; margin-bottom:10px;">Nickname already taken! Choose another one.</b>`;
-        document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="errorOkBtn" style="width:100%">OK</button>`;
-        showModalWithAnimation(overlay);
-        document.getElementById('errorOkBtn').onclick = () => {
-            animateModalClose(overlay, () => {
-                if (returnToModal === 'registration') {
-                    showModalWithAnimation(document.getElementById('registrationModal'));
-                    document.getElementById('regNickInput').value = '';
-                    document.getElementById('regNickInput').focus();
-                } else if (returnToModal === 'profile') {
-                    showModalWithAnimation(document.getElementById('profileModal'));
-                }
-            });
-        };
-    }
-    
-    function showRegistrationModal() {
-        document.getElementById('regNickInput').value = '';
-        showModalWithAnimation(document.getElementById('registrationModal'));
-        setTimeout(() => document.getElementById('regNickInput').focus(), 100);
-    }
-    
-    function showRules(fromRegistration = false) {
-        const overlay = document.getElementById('modal-overlay');
-        document.getElementById('modal-text').innerHTML = `<b style="color:white; display:block; margin-bottom:10px;">Legal Disclaimer</b>
-        This application uses P2P (Peer-to-Peer) technology. All data is transferred directly between devices.<br><br>
-        The developer does NOT store, monitor, or have access to your conversations. Therefore, the developer is NOT responsible for user behavior or content shared.<br><br>
-        This tool was created for good purposes and privacy. Please use it responsibly.`;
-        document.getElementById('modal-actions').innerHTML = `<button class="modal-btn" id="rulesOkBtn" style="width:100%">I UNDERSTAND</button>`;
-        showModalWithAnimation(overlay);
-        document.getElementById('rulesOkBtn').onclick = () => {
-            animateModalClose(overlay, () => {
-                if (fromRegistration) showModalWithAnimation(document.getElementById('registrationModal'));
-            });
-        };
-    }
-    
-    function showRulesFromHome() { showRules(false); }
-    
-    function openProfileModal() {
-        document.getElementById('modalNickInput').value = myNick;
-        document.getElementById('modalAvatarImg').src = myAvatar;
-        document.getElementById('modalStatusSelect').value = myStatus;
-        tempMuted = isSoundMuted;
-        updateMuteButtonVisual();
-        showModalWithAnimation(document.getElementById('profileModal'));
-    }
-    
-    function openAvatarUploadFromProfile() { document.getElementById('customAvatarInput').click(); }
-    
-    window.handleCustomAvatarUpload = function(file) {
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-            tempAvatar = ev.target.result;
-            document.getElementById('modalAvatarImg').src = tempAvatar;
-        };
-        reader.readAsDataURL(file);
+        if (currentChatPeer === peerId) peerNickChat.innerText = chat.displayName;
+        updateChatsListUI();
+        await saveAllChats();
+        animateModalClose(document.getElementById('peerProfileModal'));
     };
-    
-    function openPeerProfile() {
-        const peerId = currentChatPeer;
-        if (!peerId) return;
-        const chat = activeChats.get(peerId);
-        if (!chat) return;
-        
-        const currentDisplayName = chat.displayName || chat.nick;
-        
-        document.getElementById('peerModalAvatar').src = chat.avatar || 'image/ava1.png';
-        document.getElementById('editPeerDisplayName').value = currentDisplayName;
-        document.getElementById('realNickDisplay').innerHTML = 'ID: ' + escapeHtml(chat.nick);
-        
-        showModalWithAnimation(document.getElementById('peerProfileModal'));
-        
-        const cancelBtn = document.getElementById('cancelPeerEdit');
-        const saveBtn = document.getElementById('savePeerDisplayNameBtn');
-        
-        const newCancelBtn = cancelBtn.cloneNode(true);
-        const newSaveBtn = saveBtn.cloneNode(true);
-        cancelBtn.parentNode.replaceChild(newCancelBtn, cancelBtn);
-        saveBtn.parentNode.replaceChild(newSaveBtn, saveBtn);
-        
-        newCancelBtn.onclick = () => {
-            animateModalClose(document.getElementById('peerProfileModal'));
-        };
-        
-        newSaveBtn.onclick = () => {
-            const newDisplayName = document.getElementById('editPeerDisplayName').value.trim();
-            
-            if (newDisplayName === "") {
-                chat.displayName = chat.nick;
-                localStorage.removeItem(`display_name_${peerId}`);
-            } else {
-                chat.displayName = newDisplayName;
-                localStorage.setItem(`display_name_${peerId}`, newDisplayName);
-            }
-            
-            if (currentChatPeer === peerId) {
-                peerNickChat.innerText = chat.displayName;
-            }
-            
-            updateChatsListUI();
-            saveAllChats();
-            animateModalClose(document.getElementById('peerProfileModal'));
-        };
-    }
-    
-    let tempAvatar = myAvatar;
-    
-    function startWithNick(nick, fromRegistration = true) {
-        if (peer) peer.destroy();
-        peer = new Peer(nick, { debug: 2 });
-        
-        peer.on('open', () => {
-            updateStatus('ONLINE', '#da8f27');
-            if (fromRegistration) {
-                myNick = nick;
-                localStorage.setItem('soc-nickname', myNick);
-                updateHomeUI();
-            }
-            loadSavedChats();
-            for (const [peerId, chat] of activeChats.entries()) {
-                if (peerId !== myNick && (!chat.conn || !chat.conn.open)) {
-                    const newConn = peer.connect(peerId);
-                    chat.conn = newConn;
-                    setupConnectionForPeer(peerId, newConn);
-                }
-            }
-            updateChatsListUI();
-            checkActiveChatState();
-        });
-        
-        peer.on('error', (err) => {
-            console.warn(err);
-            updateStatus('ERROR', '#aa5555');
-            if (err.type === 'unavailable-id' && fromRegistration) {
-                animateModalClose(document.getElementById('registrationModal'), () => {
-                    showNicknameTakenError('registration');
-                });
-            }
-        });
-        
-        peer.on('connection', (incomingConn) => {
-            const peerId = incomingConn.peer;
-            if (activeChats.has(peerId)) {
-                const existing = activeChats.get(peerId);
-                if (existing.conn && existing.conn.open) { incomingConn.close(); return; }
-            }
-            if (activeChats.size >= 30) { incomingConn.close(); return; }
-            activeChats.set(peerId, {
-                conn: incomingConn,
-                nick: peerId,
-                avatar: 'image/ava1.png',
-                status: 'online',
-                displayName: peerId,
-                unreadCount: 0,
-                lastMessage: '---',
-                history: []
-            });
-            saveAllChats();
-            setupConnectionForPeer(peerId, incomingConn);
-            updateChatsListUI();
-        });
+}
 
-        peer.on('call', (incomingCall) => {
-            handleIncomingCall(incomingCall);
-        });
-        
-        updateStatus('CONNECTING...', '#b0b0b0');
-    }
-    
-    document.getElementById('regSubmitBtn').onclick = () => {
-        const newNick = document.getElementById('regNickInput').value.trim();
-        if (!isValidNick(newNick)) {
-            animateModalClose(document.getElementById('registrationModal'), () => { showValidationError('registration'); });
-            return;
-        }
-        animateModalClose(document.getElementById('registrationModal'), () => { startWithNick(newNick, true); });
-    };
-    
-    document.getElementById('regRulesBtn').onclick = () => {
-        animateModalClose(document.getElementById('registrationModal'), () => { showRules(true); });
-    };
-    
-    document.getElementById('mainProfileBtn').addEventListener('click', openProfileModal);
-    document.getElementById('modalAvatarClickArea').onclick = (e) => { e.stopPropagation(); openAvatarUploadFromProfile(); };
-
-    document.getElementById('cancelProfileBtn').onclick = () => {
-        tempMuted = isSoundMuted;
-        animateModalClose(document.getElementById('profileModal'));
-    };
-
-    document.getElementById('saveProfileBtn').onclick = () => {
-        isSoundMuted = tempMuted;
-        localStorage.setItem('soc-muted', isSoundMuted);
-        applyMuteState();
-
-        let newNick = document.getElementById('modalNickInput').value.trim();
-        let newAvatar = tempAvatar;
-        let newStatus = document.getElementById('modalStatusSelect').value;
-        
-        if (newNick === myNick || newNick === "") {
-            myAvatar = newAvatar;
-            myStatus = newStatus;
-            localStorage.setItem('soc-avatar', myAvatar);
-            localStorage.setItem('soc-status', myStatus);
+function bindPeerEvents(targetPeer, fromRegistration) {
+    targetPeer.on('open', async () => {
+        updateStatus('ONLINE', '#da8f27');
+        if (fromRegistration) {
+            myNick = targetPeer.id;
+            localStorage.setItem('soc-nickname', myNick);
             updateHomeUI();
-            if (currentConn && currentConn.open) currentConn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
-            animateModalClose(document.getElementById('profileModal'));
-            return;
         }
-        
-        if (!isValidNick(newNick)) {
-            animateModalClose(document.getElementById('profileModal'), () => { showValidationError('profile'); });
-            return;
+        await loadSavedChats();
+        for (const [peerId, chat] of activeChats.entries()) {
+            if (peerId !== myNick && (!chat.conn || !chat.conn.open)) {
+                const newConn = targetPeer.connect(peerId);
+                chat.conn = newConn;
+                setupConnectionForPeer(peerId, newConn);
+            }
         }
-        
-        animateModalClose(document.getElementById('profileModal'));
-        
-        let oldNick = myNick;
-        let oldAvatar = myAvatar;
-        let oldStatus = myStatus;
-        let oldPeer = peer;
-        
-        myNick = newNick;
+        updateChatsListUI();
+        checkActiveChatState();
+    });
+
+    targetPeer.on('error', (err) => {
+        updateStatus('ERROR', '#aa5555');
+        if (err.type === 'unavailable-id' && fromRegistration) {
+            animateModalClose(document.getElementById('registrationModal'), () => showNicknameTakenError('registration'));
+        }
+    });
+
+    targetPeer.on('connection', async (incomingConn) => {
+        const peerId = incomingConn.peer;
+        if (activeChats.has(peerId)) {
+            const existing = activeChats.get(peerId);
+            if (existing.conn && existing.conn.open) { incomingConn.close(); return; }
+        }
+        if (activeChats.size >= 30) { incomingConn.close(); return; }
+        activeChats.set(peerId, {
+            conn: incomingConn, nick: peerId, avatar: 'image/ava1.png', status: 'online',
+            displayName: peerId, unreadCount: 0, lastMessage: '---', lastActivity: Date.now(), history: []
+        });
+        await saveAllChats();
+        setupConnectionForPeer(peerId, incomingConn);
+        updateChatsListUI();
+    });
+
+    targetPeer.on('call', handleIncomingCall);
+}
+
+function startWithNick(nick, fromRegistration = true) {
+    if (peer) peer.destroy();
+    peer = new Peer(nick, { debug: 2 });
+    bindPeerEvents(peer, fromRegistration);
+    updateStatus('CONNECTING...', '#b0b0b0');
+}
+
+document.getElementById('regSubmitBtn').onclick = () => {
+    const newNick = document.getElementById('regNickInput').value.trim();
+    if (!isValidNick(newNick)) {
+        animateModalClose(document.getElementById('registrationModal'), () => showValidationError('registration'));
+        return;
+    }
+    animateModalClose(document.getElementById('registrationModal'), () => startWithNick(newNick, true));
+};
+
+document.getElementById('regRulesBtn').onclick = () => animateModalClose(document.getElementById('registrationModal'), () => showRules(true));
+document.getElementById('mainProfileBtn').addEventListener('click', openProfileModal);
+document.getElementById('modalAvatarClickArea').onclick = (e) => { e.stopPropagation(); openAvatarUploadFromProfile(); };
+
+document.getElementById('cancelProfileBtn').onclick = () => {
+    tempMuted = isSoundMuted;
+    animateModalClose(document.getElementById('profileModal'));
+};
+
+document.getElementById('saveProfileBtn').onclick = () => {
+    isSoundMuted = tempMuted;
+    localStorage.setItem('soc-muted', isSoundMuted);
+    applyMuteState();
+
+    const newNick = document.getElementById('modalNickInput').value.trim();
+    const newAvatar = tempAvatar;
+    const newStatus = document.getElementById('modalStatusSelect').value;
+
+    if (!newNick || newNick === myNick) {
         myAvatar = newAvatar;
         myStatus = newStatus;
-        localStorage.setItem('soc-nickname', myNick);
         localStorage.setItem('soc-avatar', myAvatar);
         localStorage.setItem('soc-status', myStatus);
         updateHomeUI();
-        
-        if (peer) peer.destroy();
-        peer = new Peer(myNick, { debug: 2 });
-        
-        peer.on('open', () => {
-            updateStatus('ONLINE', '#da8f27');
-            if (currentConn && currentConn.open) currentConn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
-            for (const [peerId, chat] of activeChats.entries()) {
-                if (chat.conn && chat.conn.open) chat.conn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
-            }
-        });
-        
-        peer.on('error', (err) => {
-            if (err.type === 'unavailable-id') {
-                myNick = oldNick;
-                myAvatar = oldAvatar;
-                myStatus = oldStatus;
-                localStorage.setItem('soc-nickname', myNick);
-                localStorage.setItem('soc-avatar', myAvatar);
-                localStorage.setItem('soc-status', myStatus);
-                updateHomeUI();
-                if (peer) peer.destroy();
-                peer = oldPeer;
-                showNicknameTakenError('profile');
-            }
-        });
-        
-        peer.on('connection', (incomingConn) => {
-            const peerId = incomingConn.peer;
-            if (activeChats.has(peerId)) {
-                const existing = activeChats.get(peerId);
-                if (existing.conn && existing.conn.open) { incomingConn.close(); return; }
-            }
-            if (activeChats.size >= 30) { incomingConn.close(); return; }
-            activeChats.set(peerId, {
-                conn: incomingConn,
-                nick: peerId,
-                avatar: 'image/ava1.png',
-                status: 'online',
-                displayName: peerId,
-                unreadCount: 0,
-                lastMessage: '---',
-                history: []
-            });
-            saveAllChats();
-            setupConnectionForPeer(peerId, incomingConn);
-            updateChatsListUI();
-        });
-
-        peer.on('call', (incomingCall) => {
-            handleIncomingCall(incomingCall);
-        });
-    };
-    
-    document.getElementById('backHomeBtn').addEventListener('click', switchToHomeMode);
-    document.getElementById('peerInfoBtn').addEventListener('click', openPeerProfile);
-    
-    if (scrollDownBtn) scrollDownBtn.addEventListener('click', scrollToBottom);
-    if (chatMessagesDiv) chatMessagesDiv.addEventListener('scroll', onChatScroll);
-    
-    document.getElementById('peer-nick-input').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); connectToPeer(); }
-    });
-
-    const msgInputEl = document.getElementById('msgInput');
-    if (msgInputEl) {
-        let lastTypingSent = 0;
-        msgInputEl.addEventListener('input', () => {
-            if (!currentConn || !currentConn.open) return;
-            const now = Date.now();
-            if (now - lastTypingSent > 500) {
-                lastTypingSent = now;
-                notifyTyping();
-            } else {
-                if (myTypingTimeout) clearTimeout(myTypingTimeout);
-                myTypingTimeout = setTimeout(() => {
-                    if (currentConn && currentConn.open) {
-                        currentConn.send({ type: 'typing', isTyping: false });
-                    }
-                }, 1500);
-            }
-        });
-        
-        msgInputEl.addEventListener('keypress', (e) => {
-            if (e.key === 'Enter' && currentConn && currentConn.open) {
-                currentConn.send({ type: 'typing', isTyping: false });
-                if (myTypingTimeout) clearTimeout(myTypingTimeout);
-            }
-        });
+        if (currentConn && currentConn.open) currentConn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
+        animateModalClose(document.getElementById('profileModal'));
+        return;
     }
-    
-    const dropOverlay = document.getElementById('dropOverlay');
-    window.addEventListener('dragover', (e) => { e.preventDefault(); });
-    window.addEventListener('dragenter', (e) => {
-        e.preventDefault();
-        if ((isDesktop || chatScreen.classList.contains('chat-visible')) && currentConn && currentConn.open) {
-            dropOverlay.classList.add('active');
-        }
-    });
-    window.addEventListener('dragleave', (e) => {
-        e.preventDefault();
-        if (e.clientY <= 0 || e.clientX <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
-            dropOverlay.classList.remove('active');
-        }
-    });
-    window.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropOverlay.classList.remove('active');
-        if ((!isDesktop && !chatScreen.classList.contains('chat-visible')) || !currentConn || !currentConn.open) return;
-        const files = e.dataTransfer.files;
-        if (files.length > 0) sendFile(files[0]);
-    });
-    
-    document.addEventListener('paste', (e) => {
-        if ((!isDesktop && !chatScreen.classList.contains('chat-visible')) || !currentConn || !currentConn.open) return;
-        const items = (e.clipboardData || e.originalEvent.clipboardData).items;
-        for (let item of items) {
-            if (item.kind === 'file') {
-                e.preventDefault();
-                const file = item.getAsFile();
-                if (file) sendFile(file);
-                return;
-            }
-        }
-    });
-    
-    checkActiveChatState();
-    applyMuteState();
 
-    requestNotificationPermissionOnLoad();
+    if (!isValidNick(newNick)) {
+        animateModalClose(document.getElementById('profileModal'), () => showValidationError('profile'));
+        return;
+    }
 
-    if(!myNick || !isValidNick(myNick)) {
+    animateModalClose(document.getElementById('profileModal'));
+    const oldNick = myNick, oldAvatar = myAvatar, oldStatus = myStatus, oldPeer = peer;
+
+    myNick = newNick; myAvatar = newAvatar; myStatus = newStatus;
+    localStorage.setItem('soc-nickname', myNick);
+    localStorage.setItem('soc-avatar', myAvatar);
+    localStorage.setItem('soc-status', myStatus);
+    updateHomeUI();
+
+    if (peer) peer.destroy();
+    peer = new Peer(myNick, { debug: 2 });
+    bindPeerEvents(peer, false);
+    peer.on('open', () => {
+        if (currentConn && currentConn.open) currentConn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
+        for (const chat of activeChats.values()) {
+            if (chat.conn && chat.conn.open) chat.conn.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
+        }
+    });
+    peer.on('error', (err) => {
+        if (err.type === 'unavailable-id') {
+            myNick = oldNick; myAvatar = oldAvatar; myStatus = oldStatus;
+            localStorage.setItem('soc-nickname', myNick);
+            localStorage.setItem('soc-avatar', myAvatar);
+            localStorage.setItem('soc-status', myStatus);
+            updateHomeUI();
+            if (peer) peer.destroy();
+            peer = oldPeer;
+            showNicknameTakenError('profile');
+        }
+    });
+};
+
+document.getElementById('backHomeBtn').addEventListener('click', switchToHomeMode);
+document.getElementById('peerInfoBtn').addEventListener('click', openPeerProfile);
+if (scrollDownBtn) scrollDownBtn.addEventListener('click', scrollToBottom);
+if (chatMessagesDiv) chatMessagesDiv.addEventListener('scroll', onChatScroll);
+
+document.getElementById('peer-nick-input').addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); connectToPeer(); }
+});
+
+const msgInputEl = document.getElementById('msgInput');
+if (msgInputEl) {
+    let lastTypingSent = 0;
+    msgInputEl.addEventListener('input', () => {
+        if (!currentConn || !currentConn.open) return;
+        const now = Date.now();
+        if (now - lastTypingSent > 500) { lastTypingSent = now; notifyTyping(); }
+        else {
+            if (myTypingTimeout) clearTimeout(myTypingTimeout);
+            myTypingTimeout = setTimeout(() => {
+                if (currentConn && currentConn.open) currentConn.send({ type: 'typing', isTyping: false });
+            }, 1500);
+        }
+    });
+    msgInputEl.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter' && currentConn && currentConn.open) {
+            currentConn.send({ type: 'typing', isTyping: false });
+            if (myTypingTimeout) clearTimeout(myTypingTimeout);
+        }
+    });
+}
+
+const dropOverlay = document.getElementById('dropOverlay');
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    if ((isDesktop || chatScreen.classList.contains('chat-visible')) && currentConn && currentConn.open) dropOverlay.classList.add('active');
+});
+window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    if (e.clientY <= 0 || e.clientX <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) dropOverlay.classList.remove('active');
+});
+window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropOverlay.classList.remove('active');
+    if ((!isDesktop && !chatScreen.classList.contains('chat-visible')) || !currentConn || !currentConn.open) return;
+    if (e.dataTransfer.files.length > 0) sendFile(e.dataTransfer.files[0]);
+});
+
+document.addEventListener('paste', (e) => {
+    if ((!isDesktop && !chatScreen.classList.contains('chat-visible')) || !currentConn || !currentConn.open) return;
+    const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+    for (const item of items) {
+        if (item.kind === 'file') { e.preventDefault(); sendFile(item.getAsFile()); return; }
+    }
+});
+
+checkActiveChatState();
+applyMuteState();
+requestNotificationPermissionOnLoad();
+
+(async () => {
+    await loadSavedChats();
+    updateChatsListUI();
+    if (!myNick || !isValidNick(myNick)) {
         showRegistrationModal();
     } else {
         startWithNick(myNick, false);
         updateHomeUI();
     }
-    
-    setTimeout(() => {
-        document.getElementById('preloader').classList.add('hide-preloader');
-        document.getElementById('mainApp').classList.add('app-visible');
-    }, 2000);
-    
-    window.addEventListener('beforeunload', () => {
-        if (localMediaStream) localMediaStream.getTracks().forEach(t => t.stop());
-        if (currentConn && currentConn.open) currentConn.close();
-        if (peer) peer.destroy();
-    });
+})();
+
+setTimeout(() => {
+    document.getElementById('preloader').classList.add('hide-preloader');
+    document.getElementById('mainApp').classList.add('app-visible');
+}, 2000);
+
+window.addEventListener('beforeunload', () => {
+    revokeAllTrackedUrls();
+    if (localMediaStream) localMediaStream.getTracks().forEach(t => t.stop());
+    if (currentConn && currentConn.open) currentConn.close();
+    if (peer) peer.destroy();
+});
+
 </script>
 </body>
 </html>
