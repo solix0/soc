@@ -1727,6 +1727,7 @@ const activeObjectUrls = new Set();
 
 let currentCall = null;
 let callRingTimeout = null;
+let ringVibrationInterval = null;
 let localMediaStream = null;
 let isMicMuted = false;
 let isVideoCall = false;
@@ -1804,6 +1805,38 @@ function stopRingingSound() {
     if (sound) { sound.pause(); sound.currentTime = 0; }
 }
 
+function startRingingVibration() {
+    stopRingingVibration();
+    if (!('vibrate' in navigator)) return;
+
+    const pattern = [500, 300, 500, 1200];
+    try { navigator.vibrate(pattern); } catch (e) {}
+
+    ringVibrationInterval = setInterval(() => {
+        if (document.getElementById('incomingCallModalOverlay')?.classList.contains('active')) {
+            try { navigator.vibrate(pattern); } catch (e) {}
+        } else {
+            stopRingingVibration();
+        }
+    }, 2500);
+}
+
+function stopRingingVibration() {
+    if (ringVibrationInterval) {
+        clearInterval(ringVibrationInterval);
+        ringVibrationInterval = null;
+    }
+    if ('vibrate' in navigator) {
+        try { navigator.vibrate(0); } catch (e) {}
+    }
+}
+
+function vibrateOnMessage() {
+    if (isSoundMuted) return;
+    if (!('vibrate' in navigator)) return;
+    try { navigator.vibrate(120); } catch (e) {}
+}
+
 function playPresenceTone(type = 'join') {
     if (isSoundMuted) return;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1851,6 +1884,7 @@ function applyMuteState() {
     if (msg) msg.muted = isSoundMuted;
     if (isSoundMuted) {
         stopRingingSound();
+        stopRingingVibration();
     }
 }
 
@@ -2616,6 +2650,7 @@ function setupConnectionForPeer(peerId, connection) {
                 });
 
                 playMsgSound();
+                vibrateOnMessage();
 
                 if (currentChatPeer === peerId) {
                     hideTypingIndicator();
@@ -2639,6 +2674,7 @@ function setupConnectionForPeer(peerId, connection) {
         } else if (payload.type === 'call_rejected' || payload.type === 'call_cancelled') {
             const callToClose = currentCall;
             currentCall = null;
+            stopRingingVibration();
             if (callToClose) {
                 try { callToClose.close(); } catch (e) {}
             }
@@ -3092,6 +3128,7 @@ async function handleIncomingFileChunk(peerId, connection, payload) {
             });
 
             playMsgSound();
+            vibrateOnMessage();
 
             if (currentChatPeer === peerId) {
                 hideTypingIndicator();
@@ -3334,10 +3371,12 @@ async function handleIncomingCall(incomingCall) {
     const incomingOverlay = document.getElementById('incomingCallModalOverlay');
     incomingOverlay.classList.add('active');
     playRingingSound();
+    startRingingVibration();
     showNotification(`● ${chat.displayName || chat.nick}`, isVideoIncoming ? 'Incoming video call' : 'Incoming call', chat.avatar);
 
     document.getElementById('rejectCallBtn').onclick = () => {
         stopRingingSound();
+        stopRingingVibration();
         incomingOverlay.classList.remove('active');
         sendCallSignal(callerId, 'call_rejected');
         try { incomingCall.close(); } catch (e) {}
@@ -3345,6 +3384,7 @@ async function handleIncomingCall(incomingCall) {
 
     document.getElementById('acceptCallBtn').onclick = async () => {
         stopRingingSound();
+        stopRingingVibration();
         incomingOverlay.classList.remove('active');
         try {
             if (isVideoIncoming) {
@@ -3384,6 +3424,7 @@ function handleCallEvents(call, isVideo) {
         clearCallRingTimeout();
         stopDialingSound();
         stopRingingSound();
+        stopRingingVibration();
         startCallTimer();
 
         const remoteAudio = document.getElementById('remoteAudio');
@@ -3474,6 +3515,7 @@ function closeCallModal() {
     stopCallTimer();
     stopDialingSound();
     stopRingingSound();
+    stopRingingVibration();
     if (localMediaStream) { localMediaStream.getTracks().forEach(t => t.stop()); localMediaStream = null; }
     document.getElementById('localVideo').srcObject = null;
     document.getElementById('remoteVideo').srcObject = null;
@@ -3825,6 +3867,7 @@ setTimeout(() => {
 
 window.addEventListener('beforeunload', () => {
     revokeAllTrackedUrls();
+    stopRingingVibration();
     if (localMediaStream) localMediaStream.getTracks().forEach(t => t.stop());
     if (currentConn && currentConn.open) currentConn.close();
     if (peer) peer.destroy();
