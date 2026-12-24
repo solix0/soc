@@ -250,7 +250,15 @@
             flex: 1;
             min-width: 0;
         }
-        .active-chat-nick { font-weight: 600; font-size: 1rem; color: #eee; margin-bottom: 4px; }
+        .active-chat-nick {
+            font-weight: 600;
+            font-size: 1rem;
+            color: #eee;
+            margin-bottom: 4px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
         .active-chat-lastmsg {
             font-size: 0.7rem;
             color: #888;
@@ -414,6 +422,7 @@
         }
         .chat-peer-info-center {
             flex: 1;
+            min-width: 0;
             display: flex;
             justify-content: center;
         }
@@ -425,8 +434,9 @@
             padding: 6px 16px;
             border-radius: 40px;
             cursor: pointer;
-            transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease, filter 0.2s ease, opacity 0.2s ease;
             border: 1px solid #3a3a3a;
+            max-width: 100%;
+            min-width: 0;
         }
         .peer-info-button:hover {
             transform: none;
@@ -434,14 +444,22 @@
         }
         .peer-info-avatar { width: 36px; height: 36px; border-radius: 50%; background: #2a2a2a; overflow: hidden; position: relative; }
         .peer-info-avatar img { width: 100%; height: 100%; object-fit: cover; }
-        .peer-info-nick { font-weight: 600; font-size: 0.95rem; color: #eee; }
+        .peer-info-nick {
+            font-weight: 600;
+            font-size: 0.95rem;
+            color: #eee;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
 
         #realNickDisplay {
             font-size: 0.85rem;
             color: #ffffff;
             background: #222;
             border: 1px solid #3a3a3a;
-            border-radius: 40px;
+            border-radius: 20px;
             padding: 8px 14px;
             margin-top: 10px;
             margin-bottom: 10px !important;
@@ -449,8 +467,10 @@
             user-select: none;
             -webkit-user-select: none;
             text-align: center;
+            overflow-wrap: anywhere;
+            word-break: break-all;
         }
-        
+
         .call-btn-header {
             background: #1a1a1a;
             border: 1px solid #3a3a3a;
@@ -557,64 +577,6 @@
             color: #888;
         }
 
-        .reactions-container {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-            margin-top: 8px;
-        }
-        .my .reactions-container {
-            justify-content: flex-end;
-        }
-        .other .reactions-container {
-            justify-content: flex-start;
-        }
-        .reaction-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 3px;
-            font-size: 0.75rem;
-            background: rgba(30, 30, 35, 0.95);
-            border-radius: 30px;
-            padding: 2px 8px;
-            color: #f0f0f0;
-            border: 1px solid #3a3a3a;
-            cursor: pointer;
-            transition: transform 0.1s ease;
-        }
-        .reaction-badge:hover {
-            transform: scale(1.05);
-        }
-        .reaction-badge.my-reaction {
-            background: rgba(105, 105, 105, 0.95);
-            border-color: #b6b6b6;
-        }
-        .reaction-count {
-            font-size: 0.7rem;
-            opacity: 0.9;
-        }
-        .reaction-picker {
-            display: flex;
-            gap: 8px;
-            background: #1a1a1a;
-            padding: 6px 10px;
-            border-radius: 40px;
-            position: fixed;
-            z-index: 1000;
-            border: 1px solid #444;
-            backdrop-filter: blur(12px);
-            box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-        }
-        .reaction-emoji {
-            font-size: 1.3rem;
-            cursor: pointer;
-            transition: transform 0.1s ease;
-            padding: 2px;
-            margin-bottom: -5px;
-        }
-        .reaction-emoji:hover {
-            transform: scale(1.2);
-        }
         .msg-time {
             font-size: 0.6rem;
             opacity: 0.5;
@@ -794,19 +756,19 @@
         }
         .modal-btn:first-child { background: #1f1f1f; color: #ccc; }
         .modal-btn:last-child { background: #222; color: #ccc; }
-.nick-input-modal {
-    background: #1a1a1a;
-    border: 1px solid #3a3a3a;
-    padding: 10px;
-    border-radius: 40px;
-    color: white;
-    width: 100%;
-    margin: 0;
-    font-size: 1rem;
-    text-align: center;
-    outline: none;
-    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease, filter 0.2s ease, opacity 0.2s ease;
-}
+        .nick-input-modal {
+            background: #1a1a1a;
+            border: 1px solid #3a3a3a;
+            padding: 10px;
+            border-radius: 40px;
+            color: white;
+            width: 100%;
+            margin: 0;
+            font-size: 1rem;
+            text-align: center;
+            outline: none;
+            transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease, filter 0.2s ease, opacity 0.2s ease;
+        }
         .nick-input-modal:hover {
             transform: none;
             background: #222;
@@ -830,12 +792,12 @@
             color: #ffffff;
         }
 
-.status-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 10px 0;
-}
+        .status-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin: 10px 0;
+        }
 
         .mute-sound-btn {
             width: 46px !important;
@@ -881,10 +843,10 @@
         }
 
         .flex-btns {
-    display: flex;
-    gap: 10px;
-    margin-top: 12px;
-}
+            display: flex;
+            gap: 10px;
+            margin-top: 12px;
+        }
         .modal-avatar-container {
             position: relative;
             display: inline-block;
@@ -1306,63 +1268,38 @@
             display: block;
         }
 
-.call-modal-overlay {
-    overflow-y: auto;
-}
-
-.call-modal-content {
-    max-height: calc(100dvh - 40px);
-    overflow: hidden;
-}
-
-.call-modal-content.expanded {
-    max-width: min(640px, 92vw) !important;
-    width: 92vw !important;
-    max-height: calc(100dvh - 40px);
-    display: flex;
-    flex-direction: column;
-}
-
-.call-modal-content.expanded .video-container.active {
-    height: auto;
-    flex: 1 1 auto;
-    min-height: 180px;
-    max-height: calc(100dvh - 240px);
-    aspect-ratio: 4 / 3;
-}
-
-.call-modal-content.expanded .call-info {
-    margin-bottom: 14px;
-    flex-shrink: 0;
-}
-
-.call-modal-content.expanded .call-controls {
-    flex-shrink: 0;
-}
-
-
-        .reaction-emoji img, 
-        .reaction-badge img {
-            width: 18px;
-            height: 18px;
-            object-fit: contain;
-            vertical-align: middle;
-            display: inline-block;
-            filter: brightness(0) invert(1);
-            margin-bottom: 5px;
+        .call-modal-overlay {
+            overflow-y: auto;
         }
 
-        .reaction-emoji {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            padding: 4px;
+        .call-modal-content {
+            max-height: calc(100dvh - 40px);
+            overflow: hidden;
         }
 
-        .reaction-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
+        .call-modal-content.expanded {
+            max-width: min(640px, 92vw) !important;
+            width: 92vw !important;
+            max-height: calc(100dvh - 40px);
+            display: flex;
+            flex-direction: column;
+        }
+
+        .call-modal-content.expanded .video-container.active {
+            height: auto;
+            flex: 1 1 auto;
+            min-height: 180px;
+            max-height: calc(100dvh - 240px);
+            aspect-ratio: 4 / 3;
+        }
+
+        .call-modal-content.expanded .call-info {
+            margin-bottom: 14px;
+            flex-shrink: 0;
+        }
+
+        .call-modal-content.expanded .call-controls {
+            flex-shrink: 0;
         }
 
         ::-webkit-scrollbar {
@@ -1495,7 +1432,7 @@
 
             <div id="connectSection" class="connect-section">
                 <div class="connect-row">
-                    <input type="text" id="peer-nick-input" placeholder="friend's nickname..." autocomplete="off">
+                    <input type="text" id="peer-nick-input" placeholder="friend's nickname..." autocomplete="off" maxlength="20">
                     <button class="connect-btn" onclick="connectToPeer()">CONNECT</button>
                 </div>
             </div>
@@ -1742,8 +1679,6 @@ let audioChunks = [];
 let activeStream = null;
 let activeChats = new Map();
 let currentChatPeer = null;
-let reactionsStore = new Map();
-let activeReactionPicker = null;
 let pendingPeerCloseModals = new Set();
 let chatsLoadedOnce = false;
 
@@ -1807,7 +1742,7 @@ function revokeAllTrackedUrls() {
 function playDialingSound() {
     const sound = document.getElementById('dialingSound');
     if (!sound) return;
-    sound.muted = false; // гудки вихідного дзвінка грають навіть при Mute
+    sound.muted = false;
     sound.currentTime = 0;
     sound.play().catch(() => {});
 }
@@ -2214,7 +2149,6 @@ function loadChatHistoryForPeer(peerId) {
     if (!chat || !chatMessagesDiv) return;
     chatMessagesDiv.innerHTML = '';
     lastDateLabel = '';
-    reactionsStore.clear();
     typingIndicatorEl = null;
 
     if (chat.history && chat.history.length) {
@@ -2318,133 +2252,7 @@ function addMsgToChat(data, side, type, savedTime = null, existingMsgId = null, 
     const wasNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 100;
     if (side === 'my' || wasNearBottom) container.scrollTop = container.scrollHeight;
 
-    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-
-    const isMyMessage = (side === 'my');
-    msgDiv.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        showReactionPicker(msgDiv, msgId, isMyMessage);
-        return false;
-    });
-    let lastTap = 0;
-    msgDiv.addEventListener('touchstart', (e) => {
-        const nowMs = Date.now();
-        if (nowMs - lastTap < 300 && nowMs - lastTap > 0) {
-            e.preventDefault();
-            showReactionPicker(msgDiv, msgId, isMyMessage);
-        }
-        lastTap = nowMs;
-    });
-
     setTimeout(() => checkScrollPosition(), 50);
-}
-
-function showReactionPicker(msgElement, msgId, isMyMessage) {
-    if (activeReactionPicker) { activeReactionPicker.remove(); activeReactionPicker = null; }
-    const picker = document.createElement('div');
-    picker.className = 'reaction-picker';
-
-    const reactions = [
-        'image/emo1.png', 'image/emo2.png', 'image/emo3.png',
-        'image/emo4.png', 'image/emo5.png', 'image/emo6.png'
-    ];
-
-    reactions.forEach(imgPath => {
-        const span = document.createElement('span');
-        span.className = 'reaction-emoji';
-        const img = document.createElement('img');
-        img.src = imgPath;
-        img.draggable = false;
-        span.appendChild(img);
-        span.onclick = (e) => {
-            e.stopPropagation();
-            sendReactionToggle(msgId, imgPath);
-            picker.remove();
-            activeReactionPicker = null;
-        };
-        picker.appendChild(span);
-    });
-
-    const rect = msgElement.getBoundingClientRect();
-    const viewportHeight = window.innerHeight;
-    const viewportWidth = window.innerWidth;
-    let top = rect.top - 50;
-    if (top < 10) top = rect.bottom + 10;
-    if (top + 60 > viewportHeight) top = viewportHeight - 70;
-    if (top < 0) top = 5;
-
-    let left = isMyMessage ? rect.left - 238 : rect.right - 28;
-    if (isMyMessage && left < 5) left = rect.right + 2;
-    if (!isMyMessage && left + 230 > viewportWidth) left = rect.left - 232;
-    if (left < 5) left = 5;
-    if (left + 230 > viewportWidth) left = viewportWidth - 235;
-
-    picker.style.cssText = `position:fixed; top:${top}px; left:${left}px; z-index:1000;`;
-    document.body.appendChild(picker);
-    activeReactionPicker = picker;
-
-    const closePicker = (e) => {
-        if (picker && !picker.contains(e.target)) {
-            picker.remove();
-            activeReactionPicker = null;
-            document.removeEventListener('click', closePicker);
-        }
-    };
-    setTimeout(() => document.addEventListener('click', closePicker), 10);
-}
-
-function sendReactionToggle(msgId, emoji) {
-    if (!currentConn || !currentConn.open) return;
-    currentConn.send({ type: 'reaction_toggle', msgId, emoji });
-    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-    const store = reactionsStore.get(msgId);
-    store.my = (store.my === emoji) ? null : emoji;
-    updateReactionsUI(msgId);
-}
-
-function handlePeerReaction(msgId, emoji) {
-    if (!reactionsStore.has(msgId)) reactionsStore.set(msgId, { my: null, peer: null });
-    const store = reactionsStore.get(msgId);
-    store.peer = (store.peer === emoji) ? null : emoji;
-    updateReactionsUI(msgId);
-}
-
-function updateReactionsUI(msgId) {
-    const targetMsg = document.querySelector(`.msg[data-msg-id="${msgId}"]`);
-    if (!targetMsg) return;
-    const old = targetMsg.querySelector('.reactions-container');
-    if (old) old.remove();
-
-    const store = reactionsStore.get(msgId);
-    if (!store) return;
-
-    const reactionsContainer = document.createElement('div');
-    reactionsContainer.className = 'reactions-container';
-    const imgHTML = (path) => `<img src="${path}" draggable="false">`;
-
-    if (store.my && store.peer && store.my === store.peer) {
-        const badge = document.createElement('div');
-        badge.className = 'reaction-badge my-reaction';
-        badge.innerHTML = `${imgHTML(store.my)} <span class="reaction-count">2</span>`;
-        badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.my); };
-        reactionsContainer.appendChild(badge);
-    } else {
-        if (store.my) {
-            const badge = document.createElement('div');
-            badge.className = 'reaction-badge my-reaction';
-            badge.innerHTML = imgHTML(store.my);
-            badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.my); };
-            reactionsContainer.appendChild(badge);
-        }
-        if (store.peer) {
-            const badge = document.createElement('div');
-            badge.className = 'reaction-badge';
-            badge.innerHTML = imgHTML(store.peer);
-            badge.onclick = (e) => { e.stopPropagation(); sendReactionToggle(msgId, store.peer); };
-            reactionsContainer.appendChild(badge);
-        }
-    }
-    if (reactionsContainer.children.length > 0) targetMsg.appendChild(reactionsContainer);
 }
 
 function getOrCreateTypingIndicator() {
@@ -2654,8 +2462,6 @@ function setupConnectionForPeer(peerId, connection) {
                     connection.send({ type: 'file_ack', msgId: payload.msgId });
                 } catch (e) {}
             }
-        } else if (payload.type === 'reaction_toggle') {
-            if (currentChatPeer === peerId) handlePeerReaction(payload.msgId, payload.emoji);
         } else if (payload.type === 'typing') {
             if (currentChatPeer === peerId) handlePeerTyping(!!payload.isTyping);
         } else if (payload.type === 'peer_closed_chat') {
@@ -2738,7 +2544,6 @@ async function finalizeRemoveChat(peerId) {
     if (chat.conn && chat.conn.open) {
         try { chat.conn.close(); } catch (e) {}
     }
-    if (chat.history) chat.history.forEach(m => reactionsStore.delete(m.msgId));
     activeChats.delete(peerId);
     await socDB.deleteChat(peerId);
     if (currentChatPeer === peerId) {
