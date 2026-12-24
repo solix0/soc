@@ -1447,8 +1447,8 @@
 </head>
 <body>
 <!-- Sound -->
-<audio id="dialingSound" src="https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3" loop preload="auto"></audio>
-<audio id="ringingSound" src="https://assets.mixkit.co/active_storage/sfx/2865/2865-preview.mp3" loop preload="auto"></audio>
+<audio id="dialingSound" src="audio/waiting.wav" loop preload="auto"></audio>
+<audio id="ringingSound" src="audio/call.wav" loop preload="auto"></audio>
 <audio id="msgSound" src="https://assets.mixkit.co/active_storage/sfx/2354/2354-preview.mp3" preload="auto"></audio>
 <audio id="remoteAudio" autoplay></audio>
 
@@ -1726,6 +1726,7 @@ let chatsLoadedOnce = false;
 const activeObjectUrls = new Set();
 
 let currentCall = null;
+let callRingTimeout = null;
 let localMediaStream = null;
 let isMicMuted = false;
 let isVideoCall = false;
@@ -1780,22 +1781,55 @@ function revokeAllTrackedUrls() {
 }
 
 function playDialingSound() {
-    if (isSoundMuted) return;
     const sound = document.getElementById('dialingSound');
-    if (sound) { sound.currentTime = 0; sound.play().catch(() => {}); }
+    if (!sound) return;
+    sound.muted = false; // гудки вихідного дзвінка грають навіть при Mute
+    sound.currentTime = 0;
+    sound.play().catch(() => {});
 }
 function stopDialingSound() {
     const sound = document.getElementById('dialingSound');
     if (sound) { sound.pause(); sound.currentTime = 0; }
 }
 function playRingingSound() {
-    if (isSoundMuted) return;
     const sound = document.getElementById('ringingSound');
-    if (sound) { sound.currentTime = 0; sound.play().catch(() => {}); }
+    if (!sound) return;
+    sound.muted = isSoundMuted;
+    if (isSoundMuted) return;
+    sound.currentTime = 0;
+    sound.play().catch(() => {});
 }
 function stopRingingSound() {
     const sound = document.getElementById('ringingSound');
     if (sound) { sound.pause(); sound.currentTime = 0; }
+}
+
+function playPresenceTone(type = 'join') {
+    if (isSoundMuted) return;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = type === 'join' ? [523.25, 659.25] : [659.25, 440];
+
+    notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + i * 0.09);
+
+        gain.gain.setValueAtTime(0.0001, now + i * 0.09);
+        gain.gain.exponentialRampToValueAtTime(0.07, now + i * 0.09 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.09 + 0.22);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + i * 0.09);
+        osc.stop(now + i * 0.09 + 0.24);
+    });
+
+    setTimeout(() => ctx.close().catch(() => {}), 600);
 }
 
 function updateMuteButtonVisual() {
@@ -1811,10 +1845,13 @@ function applyMuteState() {
         if (isSoundMuted) btn.classList.add('muted');
         else btn.classList.remove('muted');
     }
-    document.querySelectorAll('audio').forEach(a => {
-        if (a.id === 'remoteAudio') return;
-        a.muted = isSoundMuted;
-    });
+    const ringing = document.getElementById('ringingSound');
+    const msg = document.getElementById('msgSound');
+    if (ringing) ringing.muted = isSoundMuted;
+    if (msg) msg.muted = isSoundMuted;
+    if (isSoundMuted) {
+        stopRingingSound();
+    }
 }
 
 function toggleMuteSound() {
@@ -2496,13 +2533,31 @@ function onChatScroll() {
     checkScrollPosition();
 }
 
+function sendCallSignal(targetPeerId, type) {
+    if (!targetPeerId) return;
+    const activeConn = getActiveConnForPeer(targetPeerId);
+    if (activeConn) {
+        try { activeConn.send({ type }); } catch (e) {}
+        return;
+    }
+    if (peer && !peer.destroyed) {
+        const tempConn = peer.connect(targetPeerId);
+        tempConn.on('open', () => {
+            try { tempConn.send({ type }); } catch (e) {}
+            setTimeout(() => { try { tempConn.close(); } catch (e) {} }, 500);
+        });
+    }
+}
+
 function setupConnectionForPeer(peerId, connection) {
     const chat = activeChats.get(peerId);
     if (!chat) return;
     chat.conn = connection;
 
     connection.on('open', () => {
+        const wasOffline = chat.status === 'offline' || chat.status === 'connecting';
         connection.send({ type: 'profile', nick: myNick, avatar: myAvatar, status: myStatus });
+        if (wasOffline && !document.hidden) playPresenceTone('join');
         if (currentChatPeer === peerId) {
             currentConn = connection;
             updateStatus(`CHAT WITH: ${chat.nick}`, '#559b61');
@@ -2511,7 +2566,7 @@ function setupConnectionForPeer(peerId, connection) {
 
     connection.on('data', async (payload) => {
         const chatData = activeChats.get(peerId);
-        if (!chatData && payload.type !== 'peer_closed_chat') return;
+        if (!chatData && payload.type !== 'peer_closed_chat' && payload.type !== 'call_rejected' && payload.type !== 'call_cancelled') return;
 
         if (payload.type === 'profile') {
             chatData.nick = payload.nick;
@@ -2581,8 +2636,12 @@ function setupConnectionForPeer(peerId, connection) {
             if (currentChatPeer === peerId) handlePeerTyping(!!payload.isTyping);
         } else if (payload.type === 'peer_closed_chat') {
             handlePeerClosedChat(peerId, payload.nick);
-        } else if (payload.type === 'call_rejected') {
-            if (currentCall) { currentCall.close(); currentCall = null; }
+        } else if (payload.type === 'call_rejected' || payload.type === 'call_cancelled') {
+            const callToClose = currentCall;
+            currentCall = null;
+            if (callToClose) {
+                try { callToClose.close(); } catch (e) {}
+            }
             closeCallModal();
         }
     });
@@ -2590,10 +2649,12 @@ function setupConnectionForPeer(peerId, connection) {
     connection.on('close', async () => {
         const chatData = activeChats.get(peerId);
         if (chatData) {
+            const wasOnline = chatData.status === 'online';
             chatData.status = 'offline';
             updatePeerStatusUI(peerId, 'offline');
             await saveAllChats();
             updateChatsListUI();
+            if (wasOnline && !document.hidden) playPresenceTone('leave');
             if (currentChatPeer === peerId) updateStatus('OFFLINE', '#aa5555');
         }
         if (currentChatPeer === peerId) hideTypingIndicator();
@@ -3211,8 +3272,21 @@ function stopCallTimer() {
     callStartTime = null;
 }
 
+function clearCallRingTimeout() {
+    if (callRingTimeout) { clearTimeout(callRingTimeout); callRingTimeout = null; }
+}
+
+function armCallRingTimeout() {
+    clearCallRingTimeout();
+    callRingTimeout = setTimeout(() => {
+        if (!callStartTime && currentCall) {
+            endAudioCall();
+        }
+    }, 40000);
+}
+
 async function startAudioCall() {
-    if (!currentChatPeer) return;
+    if (!currentChatPeer || !peer || peer.destroyed) return;
     const chat = activeChats.get(currentChatPeer);
     if (!chat) return;
     try {
@@ -3220,12 +3294,13 @@ async function startAudioCall() {
         isVideoCall = false;
         setupCallUI(chat, 'Calling...');
         playDialingSound();
+        armCallRingTimeout();
         handleCallEvents(peer.call(currentChatPeer, localMediaStream, { metadata: { video: false } }), false);
     } catch (err) { showAlert('Could not access microphone for call'); }
 }
 
 async function startVideoCall() {
-    if (!currentChatPeer) return;
+    if (!currentChatPeer || !peer || peer.destroyed) return;
     const chat = activeChats.get(currentChatPeer);
     if (!chat) return;
     try {
@@ -3234,6 +3309,7 @@ async function startVideoCall() {
         isVideoCall = true;
         setupCallUI(chat, 'Calling...');
         playDialingSound();
+        armCallRingTimeout();
         handleCallEvents(peer.call(currentChatPeer, localMediaStream, { metadata: { video: true } }), true);
     } catch (err) { showAlert('Could not access microphone/camera for video call'); }
 }
@@ -3263,8 +3339,8 @@ async function handleIncomingCall(incomingCall) {
     document.getElementById('rejectCallBtn').onclick = () => {
         stopRingingSound();
         incomingOverlay.classList.remove('active');
-        if (chat.conn && chat.conn.open) chat.conn.send({ type: 'call_rejected' });
-        incomingCall.close();
+        sendCallSignal(callerId, 'call_rejected');
+        try { incomingCall.close(); } catch (e) {}
     };
 
     document.getElementById('acceptCallBtn').onclick = async () => {
@@ -3284,7 +3360,7 @@ async function handleIncomingCall(incomingCall) {
             handleCallEvents(incomingCall, isVideoCall);
         } catch (e) {
             showAlert('Microphone/camera access required for calls');
-            incomingCall.close();
+            try { incomingCall.close(); } catch (err) {}
         }
     };
 }
@@ -3305,6 +3381,7 @@ function handleCallEvents(call, isVideo) {
     document.getElementById('switchCameraBtn').style.display = 'none';
 
     call.on('stream', (remoteStream) => {
+        clearCallRingTimeout();
         stopDialingSound();
         stopRingingSound();
         startCallTimer();
@@ -3328,8 +3405,14 @@ function handleCallEvents(call, isVideo) {
         }
     });
 
-    call.on('close', closeCallModal);
-    call.on('error', closeCallModal);
+    call.on('close', () => {
+        if (currentCall === call) currentCall = null;
+        closeCallModal();
+    });
+    call.on('error', () => {
+        if (currentCall === call) currentCall = null;
+        closeCallModal();
+    });
 }
 
 function setupCallUI(chat, statusText) {
@@ -3372,11 +3455,22 @@ async function switchCamera() {
 }
 
 function endAudioCall() {
-    if (currentCall) { currentCall.close(); currentCall = null; }
+    const callToClose = currentCall;
+    const targetPeerId = callToClose?.peer || currentChatPeer;
+    const wasRingingOutgoing = !!callRingTimeout && !callStartTime;
+
+    currentCall = null;
+    if (wasRingingOutgoing && targetPeerId) {
+        sendCallSignal(targetPeerId, 'call_cancelled');
+    }
+    if (callToClose) {
+        try { callToClose.close(); } catch (e) {}
+    }
     closeCallModal();
 }
 
 function closeCallModal() {
+    clearCallRingTimeout();
     stopCallTimer();
     stopDialingSound();
     stopRingingSound();
@@ -3735,7 +3829,6 @@ window.addEventListener('beforeunload', () => {
     if (currentConn && currentConn.open) currentConn.close();
     if (peer) peer.destroy();
 });
-
 </script>
 </body>
 </html>
